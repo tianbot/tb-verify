@@ -54,6 +54,9 @@ type Snapshot struct {
 	Cancelled        bool              `json:"cancelled"`
 	RecoveryRequired bool              `json:"recoveryRequired"`
 	Error            string            `json:"error,omitempty"`
+	Conclusion       string            `json:"conclusion,omitempty"`
+	ConclusionReason string            `json:"conclusionReason,omitempty"`
+	Prompt           *Prompt           `json:"prompt,omitempty"`
 }
 
 type Device struct {
@@ -69,6 +72,7 @@ type Request struct {
 	DeviceID, HardwareRevision string
 	Resources                  []string
 	Connect                    func(context.Context) (Device, error)
+	Interactive                bool
 }
 
 type Manager struct {
@@ -78,12 +82,20 @@ type Manager struct {
 }
 
 type Run struct {
-	id     string
-	cancel context.CancelFunc
-	done   chan struct{}
-	mu     sync.Mutex
-	value  Snapshot
-	events []Event
+	id          string
+	cancel      context.CancelFunc
+	done        chan struct{}
+	mu          sync.Mutex
+	value       Snapshot
+	events      []Event
+	interactive bool
+	reply       *promptReply
+}
+
+func (m *Manager) Current() *Run {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current
 }
 
 func Open(root, executable string) (*Manager, error) {
@@ -153,7 +165,7 @@ func (m *Manager) Start(ctx context.Context, req Request) (*Run, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	run := &Run{id: id, cancel: cancel, done: make(chan struct{}), value: Snapshot{
+	run := &Run{id: id, cancel: cancel, done: make(chan struct{}), interactive: req.Interactive, value: Snapshot{
 		RunID: id, PluginDigest: req.Package.ContentDigest, Results: []json.RawMessage{},
 	}}
 	run.transition(Connecting)
@@ -178,8 +190,11 @@ func (m *Manager) Start(ctx context.Context, req Request) (*Run, error) {
 			run.value.Cancelled = true
 		}
 		run.value.RecoveryRequired = cleanupErr != nil
+		run.value.Conclusion = "NOT_ELIGIBLE"
+		run.value.ConclusionReason = "DELIVERY_EVIDENCE_UNAVAILABLE"
 		failure := errors.Join(runErr, cleanupErr, unlockErr, ctx.Err())
 		if failure != nil || run.value.Cancelled {
+			run.value.ConclusionReason = "SESSION_NOT_COMPLETED"
 			if failure != nil {
 				run.value.Error = failure.Error()
 			}
@@ -248,6 +263,11 @@ func (r *Run) Snapshot() Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := r.value
+	if out.Prompt != nil {
+		prompt := *out.Prompt
+		prompt.Body = bytes.Clone(prompt.Body)
+		out.Prompt = &prompt
+	}
 	out.Plan = bytes.Clone(out.Plan)
 	out.Results = make([]json.RawMessage, len(r.value.Results))
 	for index, result := range r.value.Results {
