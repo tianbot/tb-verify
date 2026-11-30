@@ -22,24 +22,63 @@ type SessionPackage struct {
 	HelperDigests            map[string]string
 }
 
-func LoadForRun(root *os.Root, target string, expected Result, productID, baselineID, revision string) (SessionPackage, error) {
+type ProductOption struct {
+	ID, Title string
+	Baselines []BaselineOption
+}
+
+type BaselineOption struct {
+	ID, Revision string
+}
+
+type Catalog struct {
+	Name     string
+	Products []ProductOption
+}
+
+func Inspect(root *os.Root, target string, expected Result) (Catalog, error) {
+	s, m, err := verifiedManifest(root, target, expected)
+	if err != nil {
+		return Catalog{}, err
+	}
+	out := Catalog{Name: m.Name}
+	for _, name := range m.Products {
+		p, err := readAs[product](s, name, "ProductDefinition")
+		if err != nil {
+			return Catalog{}, err
+		}
+		entry := ProductOption{ID: p.ID, Title: p.Title}
+		for _, ref := range p.Baselines {
+			entry.Baselines = append(entry.Baselines, BaselineOption{ref.ID, ref.Revision})
+		}
+		out.Products = append(out.Products, entry)
+	}
+	return out, nil
+}
+
+func verifiedManifest(root *os.Root, target string, expected Result) (*snapshot, manifest, error) {
 	s := newSnapshot()
 	if err := scanDir(root, s); err != nil {
-		return SessionPackage{}, err
+		return nil, manifest{}, err
 	}
 	result, err := checkSnapshot(s, target)
 	if err != nil {
-		return SessionPackage{}, err
+		return nil, manifest{}, err
 	}
 	if result != expected {
-		return SessionPackage{}, errors.New("installed plugin changed during resolution")
+		return nil, manifest{}, errors.New("installed plugin changed during resolution")
 	}
 	m, err := readAs[manifest](s, "plugin.json", "Manifest")
+	return s, m, err
+}
+
+func LoadForRun(root *os.Root, target string, expected Result, productID, baselineID, revision string) (SessionPackage, error) {
+	s, m, err := verifiedManifest(root, target, expected)
 	if err != nil {
 		return SessionPackage{}, err
 	}
 	loaded := SessionPackage{
-		Result: result, Entry: strings.TrimPrefix(path.Ext(m.Entry), "."), Source: string(s.files[m.Entry]),
+		Result: expected, Entry: strings.TrimPrefix(path.Ext(m.Entry), "."), Source: string(s.files[m.Entry]),
 		ProductID: productID, Requirements: m.Requires.Capabilities, Permissions: m.Permissions,
 		HelperDigests: make(map[string]string),
 	}

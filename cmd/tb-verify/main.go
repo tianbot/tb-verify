@@ -18,7 +18,7 @@ import (
 )
 
 const usage = `Usage:
-  tb-verify [ui [-theme system|light|dark] [-page connection|checks]]
+  tb-verify [ui [-theme system|light|dark] [-page connection|checks] [-root <directory>] [-simulation]]
   tb-verify check <directory|zip> [os/arch]
   tb-verify integrity <directory>
   tb-verify plugin [-root <directory>] install <directory|zip>

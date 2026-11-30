@@ -28,9 +28,9 @@ type Result struct {
 }
 
 type manifest struct {
-	ID, Version, APIVersion, Entry, Integrity string
-	Products                                  []string
-	Requires                                  struct {
+	ID, Name, Version, APIVersion, Entry, Integrity string
+	Products                                        []string
+	Requires                                        struct {
 		Platforms    []string
 		Capabilities []hostcap.Requirement
 	}
@@ -48,7 +48,7 @@ type integrityItem struct {
 }
 
 type product struct {
-	ID                string
+	ID, Title         string
 	InputSchema       string
 	HardwareRevisions []string
 	Baselines         []struct{ ID, Revision, Path string }

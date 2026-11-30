@@ -62,16 +62,8 @@ func runtimeSmoke(source string, output io.Writer) error {
 	defer cancel()
 	run, err := manager.Start(ctx, session.Request{
 		Package: pkg, PublicInputs: inputs, DeviceID: "simulated-device", HardwareRevision: "fixture",
-		Connect: func(context.Context) (session.Device, error) {
-			return session.Device{
-				ID: "simulated-device", ProductID: product, HardwareRevision: "fixture",
-				Operations: map[string]hostcap.Operation{
-					capability: {Read: func(context.Context) (json.RawMessage, error) {
-						return json.RawMessage(`{"simulated":true}`), nil
-					}},
-				},
-				Stop: func(context.Context) error { return nil }, Close: func(context.Context) error { return nil },
-			}, nil
+		Connect: func(ctx context.Context) (session.Device, error) {
+			return simulationDevice(ctx, pkg, capability, "fixture")
 		},
 	})
 	if err != nil {
@@ -91,4 +83,27 @@ func runtimeSmoke(source string, output io.Writer) error {
 		return errors.New("simulated runtime did not complete")
 	}
 	return nil
+}
+
+func bindSimulation(pkg plugincheck.SessionPackage, revision string, req *session.Request) error {
+	if len(pkg.Requirements) != 1 || (pkg.Requirements[0].ID != "sim.base" && pkg.Requirements[0].ID != "sim.serial") {
+		return errors.New("所选插件需要当前工作站未配置的设备适配器")
+	}
+	req.DeviceID = "simulated-device"
+	req.Connect = func(ctx context.Context) (session.Device, error) {
+		return simulationDevice(ctx, pkg, pkg.Requirements[0].ID, revision)
+	}
+	return nil
+}
+
+func simulationDevice(ctx context.Context, pkg plugincheck.SessionPackage, capability, revision string) (session.Device, error) {
+	return session.Device{
+		ID: "simulated-device", ProductID: pkg.ProductID, HardwareRevision: revision,
+		Operations: map[string]hostcap.Operation{
+			capability: {Read: func(ctx context.Context) (json.RawMessage, error) {
+				return json.RawMessage(`{"simulated":true}`), ctx.Err()
+			}},
+		},
+		Stop: func(context.Context) error { return nil }, Close: func(context.Context) error { return nil },
+	}, ctx.Err()
 }

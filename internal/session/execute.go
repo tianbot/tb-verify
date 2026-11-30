@@ -16,7 +16,7 @@ import (
 	"github.com/tianbot/tb-verify/internal/worker"
 )
 
-func (m *Manager) prepare(ctx context.Context, pkg plugincheck.SessionPackage, inputs json.RawMessage) (json.RawMessage, error) {
+func (m *Manager) DescribeForm(ctx context.Context, pkg plugincheck.SessionPackage) (json.RawMessage, error) {
 	describeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	described, err := probe.RunRuntime(describeCtx, m.executable, call(pkg, "describe", json.RawMessage(`null`)), nil)
 	cancel()
@@ -31,6 +31,7 @@ func (m *Manager) prepare(ctx context.Context, pkg plugincheck.SessionPackage, i
 		Products []struct {
 			ID             string
 			RequiredChecks []string
+			Form           json.RawMessage
 		}
 	}
 	if err := json.Unmarshal(described, &descriptor); err != nil {
@@ -39,17 +40,27 @@ func (m *Manager) prepare(ctx context.Context, pkg plugincheck.SessionPackage, i
 	if descriptor.ID != pkg.ID {
 		return nil, errors.New("descriptor disagrees with plugin identity")
 	}
-	products := 0
+	var form json.RawMessage
 	for _, product := range descriptor.Products {
 		if product.ID == pkg.ProductID {
 			if !slices.Equal(slices.Sorted(slices.Values(product.RequiredChecks)), slices.Sorted(slices.Values(pkg.RequiredChecks))) {
 				return nil, errors.New("descriptor disagrees with required product checks")
 			}
-			products++
+			if form != nil {
+				return nil, errors.New("descriptor repeats the selected product")
+			}
+			form = product.Form
 		}
 	}
-	if products != 1 {
+	if form == nil {
 		return nil, errors.New("descriptor must contain the selected product once")
+	}
+	return form, nil
+}
+
+func (m *Manager) prepare(ctx context.Context, pkg plugincheck.SessionPackage, inputs json.RawMessage) (json.RawMessage, error) {
+	if _, err := m.DescribeForm(ctx, pkg); err != nil {
+		return nil, err
 	}
 	capabilities := make(map[string]string, len(pkg.Requirements))
 	for _, capability := range pkg.Requirements {
@@ -120,6 +131,8 @@ func (r *Run) hostCall(ctx context.Context, gateway hostcap.Gateway, item step, 
 		return nil, err
 	}
 	switch method {
+	case "host.prompt":
+		return r.ask(ctx, item.ID, data)
 	case "host.device.invoke":
 		return gateway.Invoke(ctx, item.RequiredCapabilities, data)
 	case "host.cancelled":
