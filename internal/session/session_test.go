@@ -120,6 +120,9 @@ func TestSessionRoundTripAndEvents(t *testing.T) {
 	}
 	pkg := testPackage(t)
 	pkg.Source = strings.Replace(pkg.Source, `const message: string = await Promise.resolve(input.step.params.label);`, invoke, 1)
+	pkg.Source = strings.Replace(pkg.Source, "artifactIds: []", `artifactIds: [await host.artifacts.saveJson({
+		name:"derived", data:{message}, derivedFrom:sample.artifactIds
+	})]`, 1)
 	run := start(t, manager, request(pkg, testDevice()))
 	snapshot := wait(t, run)
 	if snapshot.State != Completed || snapshot.Cancelled || snapshot.PlanDigest == "" ||
@@ -154,6 +157,32 @@ func TestSessionRoundTripAndEvents(t *testing.T) {
 	}
 	if _, err := os.Stat(manager.marker()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lease survived completion: %v", err)
+	}
+	archive, err := manager.History().Load(snapshot.RunID)
+	if err != nil || len(archive.Manifest.Artifacts) != 2 || len(archive.Checks()[0].References()) != 1 {
+		t.Fatalf("archive: %+v %v", archive, err)
+	}
+}
+
+func TestArchiveFailureClosesDevice(t *testing.T) {
+	root := t.TempDir()
+	manager := localManager(t, root)
+	device := testDevice()
+	stopped := false
+	device.Stop = func(context.Context) error { stopped = true; return nil }
+	device.Close = func(context.Context) error {
+		entries, err := manager.History().List()
+		if err == nil && len(entries) == 1 {
+			path := filepath.Join(root, "sessions", entries[0].Metadata.RunID, "results.json")
+			if err = os.Remove(path); err == nil {
+				err = os.Mkdir(path, 0700)
+			}
+		}
+		return err
+	}
+	final := wait(t, start(t, manager, request(testPackage(t), device)))
+	if !stopped || final.State != Failed || final.RecoveryRequired || final.ArchiveError == "" {
+		t.Fatalf("did not expose archive failure after safe stop: %+v", final)
 	}
 }
 

@@ -39,6 +39,7 @@ type shell struct {
 	message                              string
 	installPath                          string
 	remove                               *pluginregistry.Package
+	historyView
 	sessionView
 }
 
@@ -66,6 +67,9 @@ func Run(theme, page string, width, height int, autoClose time.Duration, target 
 		win.OnClosed(mygo.App.Quit)
 		win.Show()
 		app.reload(nil)
+		if page == "history" {
+			app.refreshHistory()
+		}
 		go func() {
 			ticker := time.NewTicker(100 * time.Millisecond)
 			defer ticker.Stop()
@@ -208,9 +212,12 @@ func (a *shell) view(c *ui.Context) {
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Width(208).Shrink(0).Padding(18).Gap(10).Background(c.Theme().Surface).Children(func() {
 			ui.Text(c, "TB Verify").FontSize(22).FontWeight(700)
-			for _, nav := range []struct{ page, title string }{{"connection", "产品与连接"}, {"checks", "检测运行"}, {"plugins", "插件管理"}} {
+			for _, nav := range []struct{ page, title string }{{"connection", "产品与连接"}, {"checks", "检测运行"}, {"plugins", "插件管理"}, {"history", "历史与报告"}} {
 				ui.Button(c.Key(nav.page), nav.title).Height(40).FillWidth().Selected(a.page == nav.page).OnClick(func() {
 					a.page, a.message = nav.page, ""
+					if nav.page == "history" {
+						a.refreshHistory()
+					}
 				})
 			}
 			ui.Box(c).Grow(1)
@@ -231,6 +238,8 @@ func (a *shell) view(c *ui.Context) {
 						a.manage(c)
 					case "checks":
 						a.detection(c)
+					case "history":
+						a.history(c)
 					}
 				})
 			})

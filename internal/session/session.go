@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tianbot/tb-verify/internal/evidence"
 	"github.com/tianbot/tb-verify/internal/hostcap"
 	"github.com/tianbot/tb-verify/internal/plugincheck"
 	"github.com/tianbot/tb-verify/internal/protocol"
@@ -56,6 +57,7 @@ type Snapshot struct {
 	Error            string            `json:"error,omitempty"`
 	Conclusion       string            `json:"conclusion,omitempty"`
 	ConclusionReason string            `json:"conclusionReason,omitempty"`
+	ArchiveError     string            `json:"archiveError,omitempty"`
 	Prompt           *Prompt           `json:"prompt,omitempty"`
 }
 
@@ -79,6 +81,7 @@ type Manager struct {
 	root, executable string
 	mu               sync.Mutex
 	current          *Run
+	history          *evidence.Store
 }
 
 type Run struct {
@@ -90,6 +93,8 @@ type Run struct {
 	events      []Event
 	interactive bool
 	reply       *promptReply
+	archive     *evidence.Recorder
+	archived    int
 }
 
 func (m *Manager) Current() *Run {
@@ -109,8 +114,14 @@ func Open(root, executable string) (*Manager, error) {
 	if err := os.MkdirAll(absolute, 0700); err != nil {
 		return nil, err
 	}
-	return &Manager{root: absolute, executable: executable}, nil
+	history, err := evidence.Open(filepath.Join(absolute, "sessions"))
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{root: absolute, executable: executable, history: history}, nil
 }
+
+func (m *Manager) History() *evidence.Store { return m.history }
 
 func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
@@ -164,8 +175,16 @@ func (m *Manager) Start(ctx context.Context, req Request) (*Run, error) {
 		_ = lock.Close()
 		return nil, err
 	}
+	archive, err := m.history.Begin(evidence.Metadata{
+		RunID: id, ProductID: req.Package.ProductID, DeviceID: req.DeviceID, Revision: req.HardwareRevision,
+		PluginID: req.Package.ID, PluginVersion: req.Package.Version, PluginDigest: req.Package.ContentDigest,
+		BaselineDigest: evidence.Digest(req.Package.Baseline), Inputs: req.PublicInputs, Started: time.Now().UTC(),
+	})
+	if err != nil {
+		return nil, errors.Join(errors.New("could not initialize evidence archive"), err, os.Remove(m.marker()), lock.Close())
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	run := &Run{id: id, cancel: cancel, done: make(chan struct{}), interactive: req.Interactive, value: Snapshot{
+	run := &Run{id: id, cancel: cancel, done: make(chan struct{}), interactive: req.Interactive, archive: archive, value: Snapshot{
 		RunID: id, PluginDigest: req.Package.ContentDigest, Results: []json.RawMessage{},
 	}}
 	run.transition(Connecting)
@@ -183,25 +202,12 @@ func (m *Manager) Start(ctx context.Context, req Request) (*Run, error) {
 		if cleanupErr == nil {
 			cleanupErr = os.Remove(m.marker())
 		}
-		unlockErr := lock.Close()
-		run.mu.Lock()
-		defer run.mu.Unlock()
-		if errors.Is(ctx.Err(), context.Canceled) {
-			run.value.Cancelled = true
+		run.finish(ctx.Err(), runErr, cleanupErr)
+		if err := lock.Close(); err != nil {
+			run.mu.Lock()
+			run.value.Error = errors.Join(runErr, cleanupErr, err).Error()
+			run.mu.Unlock()
 		}
-		run.value.RecoveryRequired = cleanupErr != nil
-		run.value.Conclusion = "NOT_ELIGIBLE"
-		run.value.ConclusionReason = "DELIVERY_EVIDENCE_UNAVAILABLE"
-		failure := errors.Join(runErr, cleanupErr, unlockErr, ctx.Err())
-		if failure != nil || run.value.Cancelled {
-			run.value.ConclusionReason = "SESSION_NOT_COMPLETED"
-			if failure != nil {
-				run.value.Error = failure.Error()
-			}
-			run.transition(Failed)
-			return
-		}
-		run.transition(Completed)
 	}()
 	return run, nil
 }
@@ -316,12 +322,10 @@ func (r *Run) Cancel() bool {
 
 func (r *Run) transition(state State) {
 	r.value.State = state
-	r.record("run.state_changed", "", marshal(struct {
-		State            State `json:"state"`
-		Cancelled        bool  `json:"cancelled"`
-		RecoveryRequired bool  `json:"recoveryRequired"`
-	}{state, r.value.Cancelled, r.value.RecoveryRequired}))
+	r.record("run.state_changed", "", statePayload(r.value))
 }
+
+func nextSequence(count int) string { return strconv.Itoa(count + 1) }
 
 func (r *Run) record(kind, stepID string, payload json.RawMessage) {
 	attempt := 0
@@ -329,12 +333,15 @@ func (r *Run) record(kind, stepID string, payload json.RawMessage) {
 		attempt = 1
 	}
 	r.events = append(r.events, Event{
-		Kind: "event", ProtocolMajor: 1, RunID: r.id, Seq: strconv.Itoa(len(r.events) + 1),
+		Kind: "event", ProtocolMajor: 1, RunID: r.id, Seq: nextSequence(len(r.events)),
 		Type: kind, OccurredAt: time.Now().UTC(), StepID: stepID, Attempt: attempt, Payload: bytes.Clone(payload),
 	})
 }
 
 func (m *Manager) execute(ctx context.Context, r *Run, req Request) (*shutdown, error) {
+	if err := r.checkpoint(); err != nil {
+		return nil, err
+	}
 	plan, err := m.prepare(ctx, req.Package, req.PublicInputs)
 	if err != nil {
 		return nil, err
@@ -342,6 +349,9 @@ func (m *Manager) execute(ctx context.Context, r *Run, req Request) (*shutdown, 
 	steps, err := validatePlan(plan, req.Package, req.Resources)
 	if err != nil {
 		return nil, err
+	}
+	if err := r.archive.Plan(plan); err != nil {
+		return nil, fmt.Errorf("archive frozen plan: %w", err)
 	}
 	r.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -351,6 +361,9 @@ func (m *Manager) execute(ctx context.Context, r *Run, req Request) (*shutdown, 
 	r.value.Plan, r.value.PlanDigest = plan, fmt.Sprintf("%x", sha256.Sum256(plan))
 	r.record("run.plan_frozen", "", marshal(r.value.PlanDigest))
 	r.mu.Unlock()
+	if err := r.checkpoint(); err != nil {
+		return nil, err
+	}
 	device, err := req.Connect(ctx)
 	safety := &shutdown{device: device}
 	stopOnCancel := context.AfterFunc(ctx, safety.stop)
@@ -402,6 +415,9 @@ func (m *Manager) execute(ctx context.Context, r *Run, req Request) (*shutdown, 
 		r.value.Results = previous
 		r.record("step.state_changed", item.ID, stepState("SUCCEEDED"))
 		r.mu.Unlock()
+		if err := r.checkpoint(); err != nil {
+			return safety, err
+		}
 	}
 	return safety, nil
 }

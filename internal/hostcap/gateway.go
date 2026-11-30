@@ -50,6 +50,7 @@ type Gateway struct {
 	Permissions   Permissions
 	Operations    map[string]Operation
 	HelperDigests map[string]string
+	Capture       func(capability string, value json.RawMessage) (string, error)
 }
 
 func (g Gateway) Invoke(ctx context.Context, required []string, data json.RawMessage) (json.RawMessage, error) {
@@ -96,8 +97,16 @@ func (g Gateway) Invoke(ctx context.Context, required []string, data json.RawMes
 	if err := protocol.Validate("Json", value); err != nil {
 		return nil, errors.New("adapter returned invalid JSON")
 	}
+	artifacts := []string{}
+	if g.Capture != nil {
+		id, err := g.Capture(req.Capability, value)
+		if err != nil {
+			return nil, err
+		}
+		artifacts = append(artifacts, id)
+	}
 	return json.Marshal(struct {
 		Value       json.RawMessage `json:"value"`
 		ArtifactIDs []string        `json:"artifactIds"`
-	}{value, []string{}})
+	}{value, artifacts})
 }

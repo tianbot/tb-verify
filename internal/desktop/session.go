@@ -194,6 +194,9 @@ func (a *shell) controls(c *ui.Context) {
 		if a.snapshot.Error != "" {
 			ui.Text(c, a.snapshot.Error).TextColor(c.Theme().TextMuted)
 		}
+		if a.snapshot.ArchiveError != "" {
+			ui.Text(c, "证据归档失败："+a.snapshot.ArchiveError).TextColor(ui.Hex("#c64c3f"))
+		}
 		if a.snapshot.RecoveryRequired {
 			ui.Text(c, "需要现场恢复。请核验设备已安全停止，并由工作站管理员完成恢复。").FontWeight(650)
 		}
@@ -207,8 +210,8 @@ func (a *shell) controls(c *ui.Context) {
 					label += " · 整机结论 " + a.snapshot.Conclusion
 				}
 				ui.Text(c, label).FontWeight(650)
-				if a.snapshot.ConclusionReason == "DELIVERY_EVIDENCE_UNAVAILABLE" {
-					ui.Text(c, "当前运行未生成交付证据。").TextColor(c.Theme().TextMuted)
+				if a.snapshot.ConclusionReason == "PRODUCTION_DELIVERY_NOT_SUPPORTED" {
+					ui.Text(c, "当前只读运行时不提供生产放行。").TextColor(c.Theme().TextMuted)
 				}
 				complete := 0
 				for state := range maps.Values(a.states) {
