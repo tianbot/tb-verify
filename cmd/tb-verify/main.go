@@ -26,7 +26,7 @@ const usage = `Usage:
   tb-verify plugin [-root <directory>] resolve <id> [version]
   tb-verify plugin [-root <directory>] uninstall <id> <version>
   tb-verify smoke <sim-base/main.ts>
-  tb-verify runtime-smoke <simulated-directory|zip>`
+  tb-verify runtime-smoke <simulated-or-T110-directory|zip>`
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

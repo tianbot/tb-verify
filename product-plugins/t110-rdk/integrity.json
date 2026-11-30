@@ -1,0 +1,29 @@
+{
+  "files": [
+    {
+      "path": "baselines/pilot.json",
+      "size": 1821,
+      "sha256": "66d42d87e2481e34e5bc0a3d4a1d05adebaea1699bb4ab3750d08a6e00839d55"
+    },
+    {
+      "path": "input.schema.json",
+      "size": 199,
+      "sha256": "41d7cd378f4eb6e7fc0305f241320275b86bdb8d946cd5eafd49fa36fac8f63f"
+    },
+    {
+      "path": "main.js",
+      "size": 17821,
+      "sha256": "045744f0421f2fea5c3a7b538840e3c74ea2a621a5ce5f8afddd6433b6afcc37"
+    },
+    {
+      "path": "plugin.json",
+      "size": 577,
+      "sha256": "69399b36b806b425a4fb7a81465683de986256e08fccbd56b117411d8a5bcfd0"
+    },
+    {
+      "path": "products/t110-rdk.json",
+      "size": 2016,
+      "sha256": "c0c20897b4cea5a03b9a4d53b2b928c3ea92a07343ebf04d9294e0fb50f55d18"
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "id": "pilot",
+  "productId": "tianracer_t110_rdk",
+  "revision": "rdk-x5",
+  "criteria": {
+    "network": {"transport":"ssh"},
+    "identity": {"fields":["hostname","os","kernel"],"ros":"noetic"},
+    "rustdesk": {"service":"rustdesk"},
+    "envvars": {"coverage":"pending"},
+    "devices": {"coverage":"inventory"},
+    "hardware": {"platform":"RDK X5"},
+    "source": {
+      "repos":["tianracer","tianbot_core","webrtc_ros_bridge"],
+      "allowedLocal":{"tianbot_core":"feat/serial-tap-recording"},
+      "acceptUnreachable":["webrtc_ros_bridge"],
+      "acceptDirty":true,
+      "knownDivergence":{"tianbot_core":{"ref":"refs/heads/dev","local":["212785e","8c502d6"],"remote":["59bd6c8","c47921d","1229b23"]}}
+    },
+    "lannet": {"lossMax":0,"rttMax":5},
+    "teb": {"coverage":"pending"},
+    "health": {"diskWarn":85,"diskFail":95,"tempWarn":75,"tempFail":85,"memMin":0.5,"loadWarn":3},
+    "traces": {"logWarn":200,"historyWarn":800},
+    "protocol": {"bccMax":0.01,"upTypes":[0,1,2,3,16384,49153],"downTypes":[32768,32769,32770,32771,32772,49152,49153]},
+    "lidar": {"hz":{"min":28,"max":32},"points":1440,"minAngle":-180,"maxAngle":180,"tolerance":1,"valid":0.60},
+    "camera": {"hz":{"min":20,"max":40},"width":640,"height":480,"encoding":"bgr8"},
+    "tf": {"coverage":"edges"},
+    "voltage": {"low":11.0,"normal":11.0,"plausibleMin":6,"plausibleMax":16},
+    "mapping": {"resolution":0.05,"size":1984},
+    "imu": {"hz":{"min":45,"max":55},"accel":{"min":9.4,"max":10.6},"accelWarnHigh":10.3,"gyroMax":0.05,"tilt":5},
+    "odom": {"hz":{"min":95,"max":105},"drift":0.01,"seconds":5},
+    "motion": {"pulse":0.0005,"bench":0.005,"benchYaw":0.3,"distance":0.30,"tolerance":0.20,"yaw":11,"yawTolerance":6},
+    "heading": {"target":360,"tolerance":3,"warn":8,"expectedSlip":29.3,"slipWarn":15}
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "id": "tianracer_t110_rdk",
+  "title": "Tianracer T110（RDK X5）",
+  "deviceKind": "drive_base",
+  "hardwareRevisions": ["rdk-x5"],
+  "inputSchema": "input.schema.json",
+  "baselines": [{"id":"pilot","revision":"rdk-x5","path":"baselines/pilot.json"}],
+  "checks": [
+    {"id":"network","title":"连接验证","required":true,"criterionKey":"network"},
+    {"id":"identity","title":"设备身份","required":true,"criterionKey":"identity"},
+    {"id":"rustdesk","title":"RustDesk 远程桌面","required":true,"criterionKey":"rustdesk"},
+    {"id":"envvars","title":"环境变量","required":true,"criterionKey":"envvars"},
+    {"id":"devices","title":"设备节点","required":true,"criterionKey":"devices"},
+    {"id":"hardware","title":"硬件识别","required":true,"criterionKey":"hardware"},
+    {"id":"source","title":"源码一致性","required":true,"criterionKey":"source"},
+    {"id":"lannet","title":"雷达局域网","required":true,"criterionKey":"lannet"},
+    {"id":"teb","title":"TEB 局部规划","required":true,"criterionKey":"teb"},
+    {"id":"health","title":"系统健康","required":true,"criterionKey":"health"},
+    {"id":"traces","title":"使用记录","required":true,"criterionKey":"traces"},
+    {"id":"protocol","title":"底盘串口协议","required":true,"criterionKey":"protocol"},
+    {"id":"lidar","title":"激光雷达","required":true,"criterionKey":"lidar"},
+    {"id":"camera","title":"相机","required":true,"criterionKey":"camera"},
+    {"id":"tf","title":"TF 完整性","required":true,"criterionKey":"tf"},
+    {"id":"voltage","title":"电池电压","required":true,"criterionKey":"voltage"},
+    {"id":"mapping","title":"建图","required":true,"criterionKey":"mapping"},
+    {"id":"imu","title":"IMU","required":true,"criterionKey":"imu"},
+    {"id":"odom","title":"里程计","required":true,"criterionKey":"odom"},
+    {"id":"motion","title":"运动控制","required":true,"criterionKey":"motion"}
+  ],
+  "requiredSafetyGates": [],
+  "reviewOnWarnings": true
+}

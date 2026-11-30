@@ -256,8 +256,6 @@ func (a *shell) connection(c *ui.Context) {
 	title(c, "产品与连接")
 	if a.bind == nil {
 		ui.Text(c, "工作站未配置设备适配器。")
-	} else {
-		ui.Text(c, "只读模拟工作站").TextColor(c.Theme().TextMuted)
 	}
 	if len(a.plugins) == 0 && !a.busy {
 		ui.Text(c, "请在插件管理中安装本地插件。")
