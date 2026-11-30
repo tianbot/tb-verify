@@ -15,7 +15,7 @@ import (
 func runUI(args []string) error {
 	flags := flag.NewFlagSet("tb-verify ui", flag.ContinueOnError)
 	theme := flags.String("theme", "system", "system, light or dark")
-	page := flags.String("page", "connection", "connection or checks")
+	page := flags.String("page", "connection", "connection, checks or history")
 	width := flags.Int("width", 1180, "initial window width")
 	height := flags.Int("height", 780, "initial window height")
 	exit := flags.Duration("auto-close", 0, "close automatically after this duration")
@@ -31,7 +31,7 @@ func runUI(args []string) error {
 		return errors.New("tb-verify ui accepts flags only")
 	}
 	if (*theme != "system" && *theme != "light" && *theme != "dark") ||
-		(*page != "connection" && *page != "checks") || *width < 960 || *height < 640 || *exit < 0 {
+		(*page != "connection" && *page != "checks" && *page != "history") || *width < 960 || *height < 640 || *exit < 0 {
 		return errors.New("invalid theme, page, size or auto-close")
 	}
 	if *root == "" {

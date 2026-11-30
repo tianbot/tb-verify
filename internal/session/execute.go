@@ -84,6 +84,9 @@ func (m *Manager) prepare(ctx context.Context, pkg plugincheck.SessionPackage, i
 func (m *Manager) executeStep(ctx context.Context, r *Run, pkg plugincheck.SessionPackage,
 	gateway hostcap.Gateway, safety *shutdown, item step, previous []json.RawMessage) (checks []json.RawMessage, err error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(item.TimeoutMS)*time.Millisecond)
+	gateway.Capture = func(capability string, value json.RawMessage) (string, error) {
+		return r.archive.Capture(item.ID, "raw", capability, value, nil)
+	}
 	stopOnDeadline := context.AfterFunc(ctx, safety.stop)
 	started := false
 	defer func() {
@@ -123,7 +126,7 @@ func (m *Manager) executeStep(ctx context.Context, r *Run, pkg plugincheck.Sessi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return checkResults(result, item)
+	return checkResults(result, item, r.archive.Has)
 }
 
 func (r *Run) hostCall(ctx context.Context, gateway hostcap.Gateway, item step, method string, data json.RawMessage) (json.RawMessage, error) {
@@ -135,6 +138,23 @@ func (r *Run) hostCall(ctx context.Context, gateway hostcap.Gateway, item step, 
 		return r.ask(ctx, item.ID, data)
 	case "host.device.invoke":
 		return gateway.Invoke(ctx, item.RequiredCapabilities, data)
+	case "host.artifacts.saveJson":
+		if err := protocol.Validate("HostSaveJsonInput", data); err != nil {
+			return nil, err
+		}
+		var input struct {
+			Name        string
+			Data        json.RawMessage
+			DerivedFrom []string
+		}
+		if err := json.Unmarshal(data, &input); err != nil {
+			return nil, err
+		}
+		id, err := r.archive.Capture(item.ID, "derived", input.Name, input.Data, input.DerivedFrom)
+		if err != nil {
+			return nil, err
+		}
+		return marshal(id), nil
 	case "host.cancelled":
 		if err := protocol.Validate("HostCancelledInput", data); err != nil {
 			return nil, err

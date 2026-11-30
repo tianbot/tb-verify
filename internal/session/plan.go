@@ -129,7 +129,7 @@ func validatePlan(raw json.RawMessage, pkg plugincheck.SessionPackage, resources
 	return result, nil
 }
 
-func checkResults(result json.RawMessage, item step) ([]json.RawMessage, error) {
+func checkResults(result json.RawMessage, item step, hasArtifact func(string) bool) ([]json.RawMessage, error) {
 	if err := protocol.Validate("StepResult", result); err != nil {
 		return nil, err
 	}
@@ -150,10 +150,11 @@ func checkResults(result json.RawMessage, item step) ([]json.RawMessage, error) 
 		if seen[ref.CheckID] || !slices.Contains(item.CheckIDs, ref.CheckID) {
 			return nil, fmt.Errorf("step %q returned an unknown or duplicate check", item.ID)
 		}
-		if len(ref.ArtifactIDs) != 0 || slices.ContainsFunc(ref.Measurements, func(measurement struct{ ArtifactIDs []string }) bool {
-			return len(measurement.ArtifactIDs) != 0
+		unknown := func(id string) bool { return !hasArtifact(id) }
+		if slices.ContainsFunc(ref.ArtifactIDs, unknown) || slices.ContainsFunc(ref.Measurements, func(measurement struct{ ArtifactIDs []string }) bool {
+			return slices.ContainsFunc(measurement.ArtifactIDs, unknown)
 		}) {
-			return nil, fmt.Errorf("step %q referenced artifacts without an evidence store", item.ID)
+			return nil, fmt.Errorf("step %q referenced an unknown artifact", item.ID)
 		}
 		seen[ref.CheckID] = true
 	}
