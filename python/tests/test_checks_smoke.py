@@ -237,7 +237,7 @@ class TestRemoteCallsCarryProfile:
 class TestEnvVarRealPath:
     """不 stub 任何函数，走真实的读环境变量路径。
 
-    这条专门抓 P0-1（env_prefix 取值错）与 P0-3（漏传 profile）：
+    这条验证 env_prefix 取值和 profile 传递：
     临时把 env_prefix 改错，这条必须变红。
     """
 

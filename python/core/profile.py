@@ -597,10 +597,7 @@ def _require(data: Dict[str, Any], key: str, where: str) -> Any:
 
 
 def products_root() -> Path:
-    """products 目录的位置。
-
-    打包后位于 PyInstaller 的解压目录，resource_path 已处理。
-    """
+    """返回 products 目录的位置。"""
     return resource_path("products")
 
 

@@ -6,10 +6,8 @@
   MINOR  向后兼容的新功能
   PATCH  向后兼容的缺陷修复
 
-发布时更新这里的 __version__，并按 RELEASE.md 确认版本、标签和发布说明。
-
-版本号会进报告（report.tool_version），所以拿到一份报告就能反查
-是哪一版软件生成的 —— 这一点在多产品、多现场的情况下尤其重要。
+此版本标识 Python 检测核心，通过 report.tool_version 写入报告。
+Go 发行归档的版本由构建时的 tag 或提交 SHA 指定。
 """
 
 __version__ = "2.4.0"

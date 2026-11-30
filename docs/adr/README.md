@@ -9,12 +9,12 @@
 
 [ADR-0006](0006-mygo-plugin-platform.md) 确认以 MyGo 桌面壳、独立检测运行时和 JS/TS 产品插件构建多机器人检测平台，架构与 UI/UX 参考 `mygo-music`。插件提供产品流程、判定和交互描述，运行时负责会话、设备能力、停止、恢复和证据；原生 SDK 按需经辅助程序接入。
 
-目前[技术方案](../design/mygo-plugin-platform.md)、[插件接口](../design/plugin-api-v1.md)和[UI/UX 设计](../design/mygo-ui-ux.md)已完成。**P0 探针已实现**（2026-11-07，现入口为 `cmd/tb-verify/`），包含包校验、协议 schema、JS 沙箱、一次性子进程探针与原生界面预览。检测运行时会话、设备能力、证据归档与正式 UI 仍在规划中。下述架构指独立运行的 Python 实现。
+`cmd/tb-verify/` 已提供插件包校验、协议 schema、JS/TS 沙箱、一次性子进程探针与 MyGo 模拟桌面流程。检测运行时会话、设备能力、证据归档与 Python 检测插件接入仍在规划中。下述检测架构描述保留的 Python 模块。[技术方案](../design/mygo-plugin-platform.md) · [插件接口](../design/plugin-api-v1.md) · [UI/UX 设计](../design/mygo-ui-ux.md)
 
 ## 入口与产品配置
 
 <!-- ai-lint: ok 正文和表格重复 链接路径与索引重复，便于从相关架构跳转 -->
-- Python 检测工具的图形界面入口是 `python/app.py`。检测核心、报告及产品配置都位于 `python/`。见[共用核心决策](0001-shared-core-and-product-profiles.md)。
+- Python 检测核心、报告及产品配置都位于 `python/`，供检测插件接入使用。[共用核心决策](0001-shared-core-and-product-profiles.md)
 - 产品定义和阈值分别由 `profile.yaml`、`baseline.yaml` 提供；产品配置决定检测项及执行顺序，加载时检查阶段顺序与必需配置。新增能力可能需要代码修改。
 
 ## 检测与交付
@@ -100,7 +100,7 @@
 ## 连接与发布
 
 - 有线连接可能在车端创建持久 Wi-Fi 配置；自动运行模式可能启停 ROS，使用痕迹清理会删除车端数据。使用及副作用见[项目说明](../../README.md)与[开发指南](../development.md)。
-- Windows 图形界面打包见 [Qt 构建说明](../../python/RELEASE.md)。常规 CI 模板当前未启用。
+- Go 发布工作流覆盖 Linux、Windows 和 macOS。常规分支和 PR 的 CI 模板尚未启用。[发布流程](../../RELEASE.md)
 
 ## 决策记录
 
@@ -111,7 +111,7 @@
 | [0003](0003-review-and-evidence.md) | 复核记录与证据追溯 | Proposed | 尚未完整实现 |
 | [0004](0004-protocol-observation.md) | 底盘协议观测 | Proposed | 车端内嵌录音已实现并在实车验证（3571 帧零错）；代理桥接降为备选；未接入正式流程 |
 | [0005](0005-steering-calibration.md) | 转向角间接测量与标定 | Accepted | 标定完成且**判据已按物理约束重写**：打滑率 29% 是四驱同速的几何必然，姿态误差才是主判据 |
-| [0006](0006-mygo-plugin-platform.md) | MyGo 桌面壳与多机器人产品插件 | Accepted | P0 探针已实现（包校验/schema/沙箱/探针/界面 spike）；运行时会话、设备能力、正式 UI 未实现 |
+| [0006](0006-mygo-plugin-platform.md) | MyGo 桌面壳与多机器人产品插件 | Accepted | 包校验、schema、沙箱、探针和模拟桌面流程已实现，检测会话与实车接入待实现 |
 | [0007](0007-source-consistency-readonly.md) | 源码一致性只读比对远端 | Accepted | 已实现；未推送分支判 FAIL，交付镜像自带分支可经 `allowed_local_branches` 白名单降为 WARN；detached HEAD 归 WARN |
 | [0008](0008-spin-verified-criteria.md) | 落地互校的通过只由姿态误差决定 | Accepted | **已实施**（2026-11-13 实车验证：IMU/里程计转 PASS） |
 | [0009](0009-check-order-display-vs-execution.md) | 检测项重新编号使编号=执行顺序 | Accepted | **已实施**：实际采用重编号方案（原「只改展示顺序」未采用，见文末） |
