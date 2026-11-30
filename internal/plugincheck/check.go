@@ -12,20 +12,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tianbot/tb-verify/internal/hostcap"
 	"github.com/tianbot/tb-verify/internal/protocol"
 	"github.com/tianbot/tb-verify/internal/worker"
 	"golang.org/x/mod/semver"
 )
-
-type capability struct {
-	major int
-	read  string
-}
-
-var catalog = map[string]capability{
-	"sim.base":   {1, "sim.base.read"},
-	"sim.serial": {1, "sim.serial.read"},
-}
 
 const HostAPIVersion = "1.0"
 
@@ -41,15 +32,10 @@ type manifest struct {
 	Products                                  []string
 	Requires                                  struct {
 		Platforms    []string
-		Capabilities []struct {
-			ID    string
-			Major int
-		}
+		Capabilities []hostcap.Requirement
 	}
-	Permissions struct {
-		DeviceCapabilities, NetworkHosts, HelperIDs []string
-	}
-	Helpers []struct {
+	Permissions hostcap.Permissions
+	Helpers     []struct {
 		ID, Platform, Entry string
 		Files               []string
 	}
@@ -62,10 +48,16 @@ type integrityItem struct {
 }
 
 type product struct {
-	ID          string
-	InputSchema string
-	Baselines   []struct{ ID, Revision, Path string }
-	Checks      []struct{ ID, CriterionKey string }
+	ID                string
+	InputSchema       string
+	HardwareRevisions []string
+	Baselines         []struct{ ID, Revision, Path string }
+	Checks            []struct {
+		ID, CriterionKey string
+		Required         bool
+		ApplicableWhen   json.RawMessage
+	}
+	RequiredSafetyGates []struct{ ID string }
 }
 
 type baseline struct {
@@ -141,24 +133,24 @@ func (m manifest) compatible(target string) error {
 			return fmt.Errorf("duplicate capability %q", required.ID)
 		}
 		seen[required.ID] = true
-		c, ok := catalog[required.ID]
-		if !ok || c.major != required.Major {
+		if !hostcap.Supported(required.ID, required.Major) {
 			return fmt.Errorf("missing capability %s@%d", required.ID, required.Major)
 		}
-		operations[c.read] = true
+		operations[required.ID+".read"] = true
 	}
 	for _, permission := range m.Permissions.DeviceCapabilities {
 		if !operations[permission] {
 			return fmt.Errorf("unauthorized capability permission %q", permission)
 		}
 	}
-	if len(m.Permissions.NetworkHosts) != 0 || len(m.Permissions.HelperIDs) != 0 {
-		return errors.New("tb-verify only supports in-memory plugin capabilities; network/helper permissions unavailable")
+	if (len(m.Permissions.NetworkHosts) != 0) != slices.Contains(m.Permissions.DeviceCapabilities, "http.read") ||
+		(len(m.Permissions.HelperIDs) != 0) != slices.Contains(m.Permissions.DeviceCapabilities, "helper.read") {
+		return errors.New("HTTP and helper permissions require both a read permission and an allowlist")
 	}
 	return nil
 }
 
-func (m manifest) validateHelpers(s *snapshot) error {
+func (m manifest) validateHelpers(s *snapshot, target string) error {
 	seen := map[[2]string]bool{}
 	for _, helper := range m.Helpers {
 		key := [2]string{helper.ID, helper.Platform}
@@ -171,6 +163,11 @@ func (m manifest) validateHelpers(s *snapshot) error {
 			if _, ok := s.files[name]; !ok {
 				return fmt.Errorf("missing helper file %q", name)
 			}
+		}
+	}
+	for _, id := range m.Permissions.HelperIDs {
+		if !seen[[2]string{id, target}] {
+			return fmt.Errorf("helper permission %q has no declaration for %s", id, target)
 		}
 	}
 	return nil
@@ -259,7 +256,7 @@ func checkSnapshot(s *snapshot, target string) (Result, error) {
 	if err := m.compatible(target); err != nil {
 		return Result{}, err
 	}
-	if err := m.validateHelpers(s); err != nil {
+	if err := m.validateHelpers(s, target); err != nil {
 		return Result{}, err
 	}
 	productIDs := map[string]bool{}

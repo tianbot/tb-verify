@@ -24,6 +24,16 @@ var ErrMemory = moejs.ErrMemoryLimit
 // Eval executes one export in a fresh VM. No Node, network, filesystem,
 // credentials, helper or device APIs are registered.
 func Eval(call Call, progress func(json.RawMessage) error) (json.RawMessage, error) {
+	return evaluate(call, func(rt *moejs.Runtime) (moejs.Value, error) { return progressStub(rt, progress) })
+}
+
+type HostCall func(method string, input json.RawMessage) (json.RawMessage, error)
+
+func EvalWithHost(call Call, invoke HostCall) (json.RawMessage, error) {
+	return evaluate(call, func(rt *moejs.Runtime) (moejs.Value, error) { return runtimeHost(rt, invoke) })
+}
+
+func evaluate(call Call, makeHost func(*moejs.Runtime) (moejs.Value, error)) (json.RawMessage, error) {
 	mod, err := Compile(call.Entry, []byte(call.Source))
 	if err != nil {
 		return nil, err
@@ -66,7 +76,7 @@ func Eval(call Call, progress func(json.RawMessage) error) (json.RawMessage, err
 		}
 		args = append(args, input)
 		if call.Method == "execute" {
-			host, err := progressStub(rt, progress)
+			host, err := makeHost(rt)
 			if err != nil {
 				return nil, err
 			}

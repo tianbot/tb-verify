@@ -38,19 +38,39 @@ func compiler(id string, doc any) (*jsonschema.Compiler, error) {
 }
 
 func CompileInputSchema(data []byte) error {
-	doc, err := Decode(data)
+	_, err := inputSchema(data)
+	return err
+}
+
+func ValidateInputs(schema, inputs []byte) error {
+	value, err := Decode(inputs)
 	if err != nil {
 		return err
 	}
+	if _, ok := value.(map[string]any); !ok {
+		return errors.New("plugin inputs must be an object")
+	}
+	compiled, err := inputSchema(schema)
+	if err != nil {
+		return err
+	}
+	return compiled.Validate(value)
+}
+
+func inputSchema(data []byte) (*jsonschema.Schema, error) {
+	doc, err := Decode(data)
+	if err != nil {
+		return nil, err
+	}
 	if _, ok := doc.(map[string]any); !ok {
-		return errors.New("input schema must be an object")
+		return nil, errors.New("input schema must be an object")
 	}
 	const id = "urn:tb-verify:input-schema"
 	c, err := compiler(id, doc)
-	if err == nil {
-		_, err = c.Compile(id)
+	if err != nil {
+		return nil, err
 	}
-	return err
+	return c.Compile(id)
 }
 
 func Validate(name string, data []byte) error {

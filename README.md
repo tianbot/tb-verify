@@ -27,12 +27,16 @@ go run ./cmd/tb-verify ui -theme dark -page checks
 go run ./cmd/tb-verify check ./product-plugins/sim-base linux/amd64
 go run ./cmd/tb-verify check ./product-plugins/sim-serial linux/amd64
 go run ./cmd/tb-verify smoke ./product-plugins/sim-base/main.ts
+go run ./cmd/tb-verify runtime-smoke ./product-plugins/sim-base
+go run ./cmd/tb-verify runtime-smoke ./product-plugins/sim-serial
 go run ./cmd/schema-ts plugin-sdk/protocol-v1.ts --check
 go vet ./...
 go test -race ./...
 ```
 
 Windows 构建输出使用 `tb-verify.exe`。`check` 的 `os/arch` 参数可省略，默认使用本机平台。`sim-base` 和 `sim-serial` 均声明 `linux/amd64`、`windows/amd64` 和 `darwin/arm64`。在 Linux arm64 或 Intel macOS 上验证这两个样例时，显式传入 `linux/amd64`，与发布工作流一致。`smoke` 用本机子进程验证 JS/TS 探针。无图形会话的 Linux 可安装 `xvfb` 与 `xauth`，然后执行 `xvfb-run -a go run ./cmd/tb-verify ui -auto-close 2s`。
+
+`runtime-smoke` 在上述模拟插件支持的本机平台运行完整只读会话并输出有序 JSON 事件。模拟会话完成时检查结果仍为 `PENDING`。可按 Ctrl+C 取消。
 
 使用 `plugin` 子命令在本机平台管理离线开发包。默认版本库位于系统用户配置目录下的 `tb-verify/plugins`，也可指定 `-root`。安装更新版本时保留旧版，可按版本解析或卸载。卸载保留插件数据。安装同样支持包含包根文件的 `.zip`。
 
