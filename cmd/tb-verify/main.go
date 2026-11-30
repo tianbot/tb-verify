@@ -21,6 +21,10 @@ const usage = `Usage:
   tb-verify [ui [-theme system|light|dark] [-page connection|checks]]
   tb-verify check <directory|zip> [os/arch]
   tb-verify integrity <directory>
+  tb-verify plugin [-root <directory>] install <directory|zip>
+  tb-verify plugin [-root <directory>] list
+  tb-verify plugin [-root <directory>] resolve <id> [version]
+  tb-verify plugin [-root <directory>] uninstall <id> <version>
   tb-verify smoke <sim-base/main.ts>`
 
 func main() {
@@ -53,6 +57,8 @@ func run(args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(result)
 	case len(args) == 2 && args[0] == "integrity":
 		return plugincheck.WriteIntegrity(args[1], os.Stdout)
+	case args[0] == "plugin":
+		return runPlugin(args[1:], os.Stdout)
 	case len(args) == 2 && args[0] == "smoke":
 		b, err := readSource(args[1])
 		if err != nil {

@@ -120,6 +120,8 @@ func TestBadPackages(t *testing.T) {
 	}{
 		{"digest mismatch", "main.ts", "type StepInput", "type Changed", "integrity mismatch", false},
 		{"unknown api", "plugin.json", `"1.0"`, `"2.0"`, "unsupported plugin API", true},
+		{"newer api minor", "plugin.json", `"1.0"`, `"1.1"`, "unsupported plugin API", true},
+		{"older api major", "plugin.json", `"1.0"`, `"0.9"`, "unsupported plugin API", true},
 		{"missing adapter", "plugin.json", `"sim.base"`, `"missing"`, "missing capability", true},
 		{"permission outside capability", "plugin.json", "sim.base.read", "sim.base.motion", "unauthorized capability", true},
 		{"wrong platform", "plugin.json", "darwin/arm64", "darwin/amd64", "platform not declared", true},

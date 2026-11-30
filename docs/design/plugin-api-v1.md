@@ -1,6 +1,6 @@
 # 产品插件接口 v1
 
-本文是[总体技术方案](mygo-plugin-platform.md)的接口设计基线。当前仓库提供 `internal/protocol/v1.schema.json`、`plugin-sdk/` 中的 TypeScript 类型与接口、模拟插件包校验和独立 worker 探针。文中的协议示例还覆盖计划中的安装、会话、设备调用和报告。模拟检测闭环通过验证后冻结 v1.0。[可运行的验证命令](../development.md)
+本文是[总体技术方案](mygo-plugin-platform.md)的接口设计基线。Plugin API 1.0 固定包结构、`internal/protocol/v1.schema.json` 和 `plugin-sdk/` 中的接口形状，以及 `describe`、`plan`、`execute` 导出契约。软件支持同一主版本且不高于宿主的次版本，破坏兼容性的变更需要提升主版本。当前宿主实现离线注册和独立 worker 探针，会话、设备调用和报告的运行行为随模拟检测闭环验证。[可运行的验证命令](../development.md)
 
 ## 插件包与兼容性
 
@@ -53,7 +53,7 @@ demo-base/
 | `uiSchemaVersion` | 壳必须能渲染的描述模型版本；必需组件不支持时阻止开始 |
 | `entry` | 单个 ES module 的 JS/TS 入口；v1 不支持 Node API、运行时 npm 安装或在线 import |
 | `products` | 包内产品定义；每项包含产品标识、输入 schema、基线路径、必检项及适用条件 |
-| `requires.capabilities` | 所需适配器能力主版本；安装可标缺依赖，开始前必须全部满足 |
+| `requires.capabilities` | 所需适配器能力主版本；当前本地版本库要求安装时全部满足 |
 | `requires.platforms` | 已交付包可运行的平台；未列出的平台不猜测兼容 |
 | `permissions` | 对本轮设备的能力、允许的 HTTP 主机和辅助程序 ID；空列表即不允许 |
 | `helpers` | `id/platform/entry/files`，指定平台程序及完整依赖文件；摘要统一进入 `integrity.json` |
@@ -62,6 +62,12 @@ demo-base/
 路径均为包内相对路径，拒绝绝对路径、`..`、符号链接、重复归一化路径和大小写冲突。包安装时检查文件数、总展开大小、压缩比例和每文件上限，当前包校验限制见 `internal/plugincheck/`。辅助程序可以通过运行时预检使用已安装的受管解释器，缺少解释器或库时明确报依赖错误。
 
 能力声明用于兼容检查，权限用于本轮允许执行的操作，两者分别校验。插件依赖声明不会自动安装宿主模块。v1 不解析跨插件的在线依赖，公共实现应在打包时合入，或通过宿主已有的版本化能力提供。
+
+### 本地版本库
+
+`plugin install` 从本地目录或以 `plugin.json` 为根目录文件的 ZIP 中读取包，复用 `check` 的兼容与入口编译预检和 `integrity.json` 校验。登记时使用同一份经过验证的文件快照。安装完成的包标记为 `development`。发布者批准清单由后续生产接入实现。
+
+版本库按插件 ID、精确版本和内容摘要区分代码。同版本同摘要可重复安装，同版本不同摘要在已登记时拒绝覆盖。安装更高 SemVer 即更新默认版本，已登记的旧版本可显式解析。SemVer 优先级相同的构建元数据版本按完整版本字符串排序。解析会重新校验包与登记摘要。每个插件 ID 在 `data/` 下共用持久数据目录，卸载指定版本时保留该目录。活动会话和恢复记录的版本占用检查由后续运行时接入。
 
 ### 产品定义与基线
 

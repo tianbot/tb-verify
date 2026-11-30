@@ -1,5 +1,5 @@
-// Package plugincheck checks bounded directory and ZIP fixtures without
-// evaluating JavaScript, extracting ZIPs, installing packages or opening devices.
+// Package plugincheck validates and stages bounded directory and ZIP packages
+// without evaluating JavaScript or opening devices.
 package plugincheck
 
 import (
@@ -73,6 +73,9 @@ func (s *snapshot) register(name string, dir bool) error {
 			return fmt.Errorf("package path conflict: %q and %q", entry.name, old.name)
 		}
 		s.tree[key] = entry
+		if len(s.tree) > MaxEntries {
+			return errors.New("package entry count exceeds limit")
+		}
 	}
 	return nil
 }
@@ -98,12 +101,7 @@ func (s *snapshot) read(name string, size uint64, open func() (io.ReadCloser, er
 	return nil
 }
 
-func scanDir(rootName string, s *snapshot) error {
-	root, err := os.OpenRoot(rootName)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
+func scanDir(root *os.Root, s *snapshot) error {
 	return fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || name == "." {
 			return walkErr
@@ -192,7 +190,12 @@ func scan(filename string) (*snapshot, error) {
 	s := newSnapshot()
 	switch {
 	case info.IsDir():
-		err = scanDir(filename, s)
+		root, err := os.OpenRoot(filename)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return s, scanDir(root, s)
 	case info.Mode().IsRegular() && strings.EqualFold(path.Ext(filename), ".zip"):
 		err = scanZip(filename, s)
 	default:
