@@ -52,6 +52,19 @@ func HTTPRead(endpoint string) (Operation, error) {
 }
 
 func SSHRead(address, probe string, config *ssh.ClientConfig) (Operation, error) {
+	return sshRead(address, probe, config, bytesValue)
+}
+
+func SSHJSONRead(address, probe string, config *ssh.ClientConfig) (Operation, error) {
+	return sshRead(address, probe, config, func(data []byte) (json.RawMessage, error) {
+		if !json.Valid(data) {
+			return nil, errors.New("bound probe returned invalid JSON")
+		}
+		return json.RawMessage(data), nil
+	})
+}
+
+func sshRead(address, probe string, config *ssh.ClientConfig, decode func([]byte) (json.RawMessage, error)) (Operation, error) {
 	if _, _, err := net.SplitHostPort(address); err != nil || probe == "" ||
 		config == nil || config.User == "" || config.HostKeyCallback == nil {
 		return Operation{}, errors.New("SSH read requires a bound address, probe, user and host-key verifier")
@@ -87,7 +100,7 @@ func SSHRead(address, probe string, config *ssh.ClientConfig) (Operation, error)
 		if err := session.Run(probe); err != nil {
 			return nil, err
 		}
-		return bytesValue(output.buffer.Bytes())
+		return decode(output.buffer.Bytes())
 	}}, nil
 }
 

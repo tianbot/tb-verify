@@ -9,11 +9,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/tianbot/tb-verify/internal/hostcap"
 	"github.com/tianbot/tb-verify/internal/plugincheck"
 	"github.com/tianbot/tb-verify/internal/pluginregistry"
 	"github.com/tianbot/tb-verify/internal/session"
+	"github.com/tianbot/tb-verify/internal/t110"
 )
 
 func runtimeSmoke(source string, output io.Writer) error {
@@ -32,21 +34,25 @@ func runtimeSmoke(source string, output io.Writer) error {
 		return err
 	}
 	product, capability := "sim-base", "sim.base"
+	baseline, revision := "simulation", "fixture"
 	inputs := json.RawMessage(`{"label":"模拟工作站"}`)
 	switch installed.ID {
 	case "org.tianbot.demo-base":
 	case "org.tianbot.demo-serial":
 		product, capability = "sim-serial", "sim.serial"
 		inputs = json.RawMessage(`{"channel":"virtual"}`)
+	case t110.PluginID:
+		product, baseline, revision = t110.ProductID, "pilot", t110.Revision
+		inputs = json.RawMessage(`{"label":"T110 合成回放","replay":true}`)
 	default:
-		return errors.New("runtime-smoke accepts only the simulated product IDs")
+		return errors.New("runtime-smoke accepts only products with a synthetic adapter")
 	}
 	code, err := os.OpenRoot(installed.CodeDir)
 	if err != nil {
 		return err
 	}
 	defer code.Close()
-	pkg, err := plugincheck.LoadForRun(code, target, installed.Result, product, "simulation", "fixture")
+	pkg, err := plugincheck.LoadForRun(code, target, installed.Result, product, baseline, revision)
 	if err != nil {
 		return err
 	}
@@ -60,14 +66,37 @@ func runtimeSmoke(source string, output io.Writer) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	run, err := manager.Start(ctx, session.Request{
-		Package: pkg, PublicInputs: inputs, DeviceID: "simulated-device", HardwareRevision: "fixture",
+	request := session.Request{
+		Package: pkg, PublicInputs: inputs, DeviceID: "simulated-device", HardwareRevision: revision,
 		Connect: func(ctx context.Context) (session.Device, error) {
-			return simulationDevice(ctx, pkg, capability, "fixture")
+			return simulationDevice(ctx, pkg, capability, revision)
 		},
-	})
+	}
+	if installed.ID == t110.PluginID {
+		request.Interactive = true
+		if err := t110.BindFixture(pkg, revision, &request, ""); err != nil {
+			return err
+		}
+	}
+	run, err := manager.Start(ctx, request)
 	if err != nil {
 		return err
+	}
+	if request.Interactive {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			snapshot := run.Snapshot()
+			if snapshot.State == session.Completed || snapshot.State == session.Failed {
+				break
+			}
+			if snapshot.Prompt != nil {
+				if err := run.Answer(snapshot.Prompt.ID, json.RawMessage(`{}`)); err != nil {
+					run.Cancel()
+				}
+				break
+			}
+		}
 	}
 	snapshot, err := run.Wait(context.Background())
 	if err != nil {

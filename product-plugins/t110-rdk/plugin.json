@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "org.tianbot.t110-rdk",
+  "name": "Tianracer T110 RDK 试点",
+  "version": "0.1.0",
+  "apiVersion": "1.0",
+  "uiSchemaVersion": 1,
+  "entry": "main.js",
+  "products": ["products/t110-rdk.json"],
+  "requires": {
+    "capabilities": [{"id":"ssh","major":1}, {"id":"serial","major":1}],
+    "platforms": ["linux/amd64", "linux/arm64", "windows/amd64", "darwin/arm64"]
+  },
+  "permissions": {
+    "deviceCapabilities": ["ssh.read", "serial.read"],
+    "networkHosts": [],
+    "helperIds": []
+  },
+  "helpers": [],
+  "integrity": "integrity.json"
+}

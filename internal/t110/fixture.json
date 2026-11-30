@@ -1,0 +1,47 @@
+{
+  "SSH": {
+    "ssh": true,
+    "model": "D-Robotics X5",
+    "serial": "0123456789abcdef",
+    "hostname": "t110-fixture",
+    "os": "Ubuntu fixture",
+    "kernel": "fixture",
+    "noetic": true,
+    "rustdesk": "active",
+    "deviceNodes": ["/dev/ttyUSB0"],
+    "health": {"diskPct":40,"temp":51,"memGiB":2,"load":0.2},
+    "lidarNetwork": {"subnet":true,"loss":0,"rtt":0.7},
+    "traces": {"logMiB":19,"historyLines":14,"viminfo":false},
+    "source": {
+      "tianracer": {"state":"sync"},
+      "tianbot_core": {"state":"different","ref":"refs/heads/dev","localCommits":["212785e","8c502d6"],"remoteCommits":["59bd6c8","c47921d","1229b23"]},
+      "webrtc_ros_bridge": {"state":"unreachable"}
+    },
+    "ros": {
+      "baseNode": true,
+      "voltage": 10.8,
+      "scan": {"hz":30,"shape":[1440,-180,180,0.71]},
+      "camera": {"hz":29.4,"shape":[640,480,"bgr8"]},
+      "tf": [["tianracer/base_link","tianracer/laser"]],
+      "map": {"shape":[0.05,1984,1984]},
+      "imu": {"hz":50,"accelZ":9.8,"gyroMax":0.01,"tilt":1},
+      "odom": {"hz":100,"drift":0.001,"seconds":6}
+    },
+    "motion": {
+      "pulse":0.001,
+      "benchForward":0.008,
+      "benchReverse":0.008,
+      "benchLeft":1.0,
+      "benchRight":-1.0,
+      "forward":0.29,
+      "reverse":0.31,
+      "left":11,
+      "right":-11,
+      "turns":[
+        {"reached":true,"imu":361,"odom":468,"slip":50,"closure":1.1},
+        {"reached":true,"imu":-359,"odom":-465,"slip":30,"closure":1.2}
+      ]
+    }
+  },
+  "Serial": {"state":"captured","up":"55aa020001c0c1","down":"55aa060001c000002d41ad"}
+}
