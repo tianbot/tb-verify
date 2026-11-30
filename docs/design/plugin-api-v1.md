@@ -1,6 +1,6 @@
 # 产品插件接口 v1
 
-本文是[总体技术方案](mygo-plugin-platform.md)的接口设计基线。Plugin API 1.0 固定包结构、`internal/protocol/v1.schema.json` 和 `plugin-sdk/` 中的接口形状，以及 `describe`、`plan`、`execute` 导出契约。软件支持同一主版本且不高于宿主的次版本，破坏兼容性的变更需要提升主版本。当前宿主实现离线注册和独立 worker 探针，会话、设备调用和报告的运行行为随模拟检测闭环验证。[可运行的验证命令](../development.md)
+本文是[总体技术方案](mygo-plugin-platform.md)的接口设计基线。Plugin API 1.0 固定包结构、`internal/protocol/v1.schema.json` 和 `plugin-sdk/` 中的接口形状，以及 `describe`、`plan`、`execute` 导出契约。软件支持同一主版本且不高于宿主的次版本，破坏兼容性的变更需要提升主版本。当前宿主实现离线注册、Go 只读会话和独立 worker。本文还描述后续的 MyGo 接入、受控动作与报告行为。[可运行的验证命令](../development.md)
 
 ## 插件包与兼容性
 
@@ -229,6 +229,8 @@ interface Host {
 `progress` 和 `log` 限速并限制长度；它们不承担权威状态变更。`device.invoke` 的操作参数按适配器 schema 验证，实际超时取步骤剩余预算与调用预算较小者。原始采集证据由适配器交给运行时保存，脚本无法伪装为原始证据；`saveJson` 只写产品派生数据并关联来源，不接受任意文件系统路径。
 
 首版不提供通用 `host.spawn(command,args)`、shell 或原始 SSH 命令接口。SSH 适配器执行已登记并随版本审核的探针；新增探针或命令属于能力实现变更。helper 由运行时按 manifest 的 ID、平台与摘要启动，worker 通过 `device.invoke` 使用其注册能力。只读 HTTP 采集也须通过具备主机/端口约束的能力，避免插件自行绕过设备操作记录。
+
+当前 Go 运行时实现 `progress`、`log`、`cancelled` 和 `device.invoke` 的只读路径。内置只读能力的 `operation` 是 `read`，传入 `params: null`。设备、端点、探针、程序和固定参数由宿主绑定。HTTP 还要求 `networkHosts` 中存在绑定端点的主机及显式端口，辅助进程要求 `helperIds` 和已验证摘要。人工输入与派生证据接口待后续接入。
 
 凭据字段在表单 schema 中标记 `secret`；UI 直接交给运行时并替换为引用，插件只获得设备句柄及非敏感输入。凭据不放入进程命令行、普通插件存储或 IPC 调试日志。运行时异常输出和原始证据也执行脱敏。
 

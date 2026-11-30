@@ -25,7 +25,8 @@ const usage = `Usage:
   tb-verify plugin [-root <directory>] list
   tb-verify plugin [-root <directory>] resolve <id> [version]
   tb-verify plugin [-root <directory>] uninstall <id> <version>
-  tb-verify smoke <sim-base/main.ts>`
+  tb-verify smoke <sim-base/main.ts>
+  tb-verify runtime-smoke <simulated-directory|zip>`
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -45,6 +46,8 @@ func run(args []string) error {
 		return err
 	case len(args) == 1 && args[0] == "worker":
 		return probe.Serve(os.Stdin, os.Stdout)
+	case len(args) == 1 && args[0] == "runtime-worker":
+		return probe.ServeRuntime(os.Stdin, os.Stdout)
 	case len(args) >= 2 && len(args) <= 3 && args[0] == "check":
 		target := runtime.GOOS + "/" + runtime.GOARCH
 		if len(args) == 3 {
@@ -65,6 +68,8 @@ func run(args []string) error {
 			return err
 		}
 		return smoke(string(b))
+	case len(args) == 2 && args[0] == "runtime-smoke":
+		return runtimeSmoke(args[1], os.Stdout)
 	default:
 		return errors.New(usage)
 	}
