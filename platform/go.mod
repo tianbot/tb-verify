@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/MoeForge/moejs v0.1.0-alpha.11
-	github.com/egoist/mygo v0.8.1-0.20261106182104-487bc3496d89
+	github.com/egoist/mygo v0.10.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/mod v0.41.0
 )
