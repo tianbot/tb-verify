@@ -5,7 +5,7 @@
 后续平台采用 MyGo 桌面壳、独立检测运行时和产品插件，方向已确认。
 **P0 探针已落地于 `platform/`**（包校验、协议 schema、MoeJS 沙箱、一次性子进程探针、原生界面 spike）；检测运行时会话、设备能力、证据归档与正式 UI 尚未实现，与现有 Python 程序无集成。
 设计或实现新平台、插件、运行时和 UI/UX 时，先读[技术方案](docs/design/mygo-plugin-platform.md)及其接口、界面文档；当前 Python 行为与未来能力分开说明。
-`platform/` 使用 Go，验证命令见[开发指南](docs/development.md)；本仓库 CI 未启用，那些检查不会自动跑。
+`platform/` 使用 Go，验证命令见[开发指南](docs/development.md)。MyGo 的发布验证由[发布工作流](.github/workflows/release.yml)运行，常规分支和 PR 的 CI 模板仍未启用。
 NSH 探索不作为新平台选型成本或实施前置条件。
 
 ## 协作与授权

@@ -822,19 +822,19 @@ class TestFieldRequirementConsistent:
         assert "4 m × 4 m" in src
 
 
-class TestReadmeMatchesConfig:
-    """README 第一屏不能与产品配置相反（R16-3）。"""
+class TestProductDocsMatchConfig:
+    """产品说明不能与产品配置相反（R16-3）。"""
 
     _ROOT = Path(__file__).resolve().parent.parent
 
-    def test_readme_says_tap_enabled_for_t110(self):
-        src = (self._ROOT / "README.md").read_text(encoding="utf-8")
+    def test_product_docs_say_tap_enabled_for_t110(self):
+        src = (self._ROOT / "docs" / "product.md").read_text(encoding="utf-8")
         assert "enabled: true" in src
         assert "默认关闭（`ros.tap.enabled: false`）" not in src
 
-    def test_readme_prefers_embedded_recording(self):
+    def test_product_docs_prefer_embedded_recording(self):
         """首选是车端内嵌录音，桥接只是备选。"""
-        src = (self._ROOT / "README.md").read_text(encoding="utf-8")
+        src = (self._ROOT / "docs" / "product.md").read_text(encoding="utf-8")
         assert "内嵌录音" in src
         assert "备选" in src
 

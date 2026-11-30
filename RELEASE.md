@@ -1,40 +1,39 @@
-# 发布流程
+# MyGo P0 发布流程
 
-tb-verify 提供 Windows x86-64 图形界面产物。当前 `2.4.0` 尚未发布。发布、创建或移动标签、上传附件和公开 Release 需要对应授权；CI 当前未启用。
+发布资产包含 `tb-p0`、`tb-p0-ui` 和 `product-plugins/`。Linux 和 macOS 使用 `.tar.gz`，Windows 使用 `.zip`。每个归档配套一个 `.sha256` 文件。
 
-## 1. 确定源码和版本
+## GitHub Actions
 
-- 确认目标仓库 `tianbot/tb-verify`、版本号、发布渠道、负责人及授权；不要根据本地环境猜测目标。
-- 更新 `core/__init__.py` 的版本号。提交后记录完整 40 位源码 SHA；构建前确认 `HEAD` 与该 SHA 一致、工作区干净。
-- tag 使用 `vMAJOR.MINOR.PATCH`，指向同一源码提交。已有 tag 指向其他提交时停止，不移动或覆盖它。
-
-## 2. 验证和构建
-
-在 Windows x86-64 构建环境记录 Windows、Python、PyInstaller 版本及构建命令。安装 `requirements.txt`、`pytest` 和 PyInstaller，运行完整测试 `python -m pytest tests -q` 和 `python app.py --self-check`。测试用替身，不连接实车。
-
-运行 `python build.py`。脚本会覆盖同名产物；先检查需保留的文件。检查并记录：
-
-| 产物 | 要求 |
+| 目标 | Runner |
 | --- | --- |
-| `dist/tb-verify-ui.exe` | Windows x86-64；产物自身 `--self-check` 通过 |
+| `linux-amd64` | `ubuntu-24.04` |
+| `linux-arm64` | `ubuntu-24.04-arm` |
+| `windows-amd64` | `windows-2025` |
+| `darwin-amd64` | `macos-15-intel` |
+| `darwin-arm64` | `macos-15` |
 
-源码自检不能代替完整产物检查；必要时在干净 Windows 环境验证启动、资源加载和报告输出。没有签名、实车验证或独立复核时如实标明，不把自动测试结果写成对应验收。
+[`release.yml`](.github/workflows/release.yml) 在每个原生 runner 上构建 Go 产物，运行 `go vet`、Go 单测、TypeScript schema 一致性校验、插件包校验和产物的 `smoke` 命令。Linux runner 还在 Xvfb 中启动 MyGo 窗口；Windows 和 macOS 的 GUI 需要另做桌面验收。工作流使用 Python 3.12 标准库生成归档及校验和。
 
-## 3. 生成清单并准备草稿
+- **Tag 自动发布**。确认发布授权、目标版本与源码提交后，在含有工作流的提交上创建并推送 `vMAJOR.MINOR.PATCH` 格式的 tag。工作流将构建固定在该提交，全部矩阵任务成功且校验和通过后创建 GitHub Release。
+- **手动构建**。工作流进入默认分支后，在 **Actions → Cross-platform Release → Run workflow** 选择源码 ref，或填写已有 `tag`，保留 `publish` 关闭。产物可在运行页面的 **Artifacts** 下载。未填写 `tag` 时文件名包含构建提交的 SHA。
+- **手动发布**。填写已有的 `tag` 并启用 `publish`，可为该 tag 创建 Release。已发布的同名 Release 保留原有资产。完成后核对 tag、提交、资产和校验和。
 
-在同一个干净源码 checkout 中执行（PowerShell）：
+GitHub Release 的 tag 标识此次 P0 发布，MyGo 库版本由 `platform/go.mod` 决定。当前发行资产未配置发布者签名或 macOS 公证。自动验证使用模拟插件和数据。
 
-```powershell
-$sourceSha = git rev-parse HEAD
-python tools/prepare_release.py --source-sha $sourceSha
+## 本地构建与校验
+
+以下命令以 Linux amd64 为例，从仓库根目录执行。构建其他目标时，同步替换 `GOOS`、`GOARCH` 和归档参数，例如 Windows amd64 对应 `windows`、`amd64` 和 `windows-amd64`。
+
+```bash
+mkdir -p dist/release-bin
+(cd platform && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -o ../dist/release-bin/ ./cmd/tb-p0 ./cmd/tb-p0-ui)
+python -m tools.package_release linux-amd64 "sha-$(git rev-parse HEAD)"
+(cd dist/release && sha256sum --check "tb-verify-sha-$(git rev-parse HEAD)-linux-amd64.tar.gz.sha256")
 ```
 
-脚本检查源码 SHA、工作区和版本格式，确认图形界面产物的基本 PE 类型并生成 `dist/SHA256SUMS.txt` 和 `dist/release-manifest.json`；若清单已存在则停止，避免覆盖。清单中的源码 SHA 是**操作人声明**，不能单独证明二进制由该提交构建。应另留构建环境、依赖版本、测试与产物检查记录，并核对完整下载的大小和 SHA-256。
+验证已下载资产时，把归档与 `.sha256` 保存在同一目录。Linux 用 `sha256sum --check <校验文件>`，macOS 用 `shasum -a 256 -c <校验文件>`。Windows 可用 PowerShell 的 `Get-FileHash <归档> -Algorithm SHA256` 并与 `.sha256` 内容比对。
 
-按 [Release 模板](.github/RELEASE_TEMPLATE.md)准备说明，写清变化、适用平台、下载文件、校验方式、验证结果和限制。先创建 Draft 并上传 `tb-verify-ui.exe`、`SHA256SUMS.txt`、`release-manifest.json`；不要在命令行参数中传递 GitHub token。避免覆写既有版本或删除已有附件。
+## 历史 Windows Qt 产物
 
-## 4. 发布与回读
-
-核对 Draft 的仓库、tag 指向的提交、版本、附件名称、大小、SHA-256 和说明；重新下载附件验证完整性。用户授权公开后发布，并回读 Release 状态、Latest 标记、tag、附件和下载地址。源码 SHA、构建结果和发布后回读分别记录。
-
-`tools/create_release.py`、`tools/update_release.py`、`tools/publish_release.py` 是已停用的旧入口；它们曾固定旧仓库、版本或 Release ID，不能用于当前发布。
+旧版 Windows Qt 产物可在历史 [GitHub Releases](https://github.com/tianbot/tb-verify/releases) 查阅。旧版 Qt 源码当前 `2.4.0` 尚未发布。`build.py`、`core/__init__.py` 中的版本及 `tools/prepare_release.py` 仍用于旧版构建与清单校验。`tools/create_release.py`、`tools/update_release.py`、`tools/publish_release.py` 是已停用的历史入口。
