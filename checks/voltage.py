@@ -1,4 +1,4 @@
-"""14. 电池电压。
+"""16. 电池电压。
 
 关键事实：/tianracer/voltage 不是 latched 话题（源码 advertise 时没有 latch 参数），
 只在底盘节点初始化后发布一次。订阅晚了就永远读不到。
@@ -43,7 +43,7 @@ def _strict_float(text: str) -> Optional[float]:
 
 
 def run(ctx) -> CheckResult:
-    result = CheckResult(number=14, title="电池电压", status=Status.PASS)
+    result = CheckResult(number=16, title="电池电压", status=Status.PASS)
     cfg = ctx.baseline.get("voltage", {})
     timeout = int(cfg.get("sample_timeout_sec", 90))
 
@@ -104,11 +104,13 @@ def run(ctx) -> CheckResult:
             result.add("tap 状态", tap_note)
         result.status = Status.FAIL
         result.summary = (f"{timeout} 秒内未收到有效电压值。"
-                          f"可能原因：底盘未连接、话题未发布")
+                          f"可能原因：底盘未连接、话题未发布、或上报间隔太长")
         result.detail = (
-            "rosclean 后重新启动 bringup 再试一次。\n"
-            f"如果仍然读不到，用 debug_cmd_srv 查询，或检查 "
-            f"{_serial_hint(ctx)}"
+            "实车采集确认：下位机会主动低频上报电压，间隔极不规律"
+            "（20 秒架空采集只看到 3 帧）。\n"
+            f"所以 {timeout} 秒未收到不必然是故障 —— 也可能是这轮窗口没碰上。\n"
+            "排查顺序：rosclean 后重新 bringup 再试一次；"
+            f"仍然读不到就用 debug_cmd_srv 查询，或检查 {_serial_hint(ctx)}"
             + (f"\n后台抢订阅：{tap_note}" if tap_note else "")
         )
         return result
@@ -128,14 +130,18 @@ def run(ctx) -> CheckResult:
     elif status is Status.WARN:
         result.summary = f"{volts:.2f} V 偏低（交付线 {normal_v} V），建议充电"
     else:
-        result.summary = (f"{volts:.2f} V 低于交付线 {low_v} V，必须充电。"
-                          f"后续运动测试将被跳过")
+        result.summary = f"{volts:.2f} V 低于交付线 {low_v} V，必须充电"
 
-    # 电压低时明确告知已阻止运动
-    stop_below = float(cfg.get("stop_test_below_v", 11.0))
-    if volts < stop_below:
-        result.detail = (f"电压低于 {stop_below} V。按文档 7.7，"
-                         f"此状态下不得继续带载测试。\n程序会跳过第 18 项运动控制。")
+    # 电压是独立检测项（2026-11-26 用户决定），不再阻断运动测试。
+    # 这里不再写「会跳过第 20 项」—— 那句已不成立，留着会让人以为
+    # 运动没测是电压造成的，属于误导。
+    if status is not Status.PASS:
+        result.detail = (
+            f"本项独立判定，独立计入交付结论：电压不合格会让整份报告成为\n"
+            f"「不具备交付条件」，但**不会阻止第 20 项运动控制执行**。\n\n"
+            f"在低电量下测运动有电池过放风险，请自行评估。\n"
+            f"若只想做静态检查，可不勾选「允许车辆微动」。"
+        )
     return result
 
 

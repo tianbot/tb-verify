@@ -128,6 +128,9 @@ class TestWorker(QThread):
                 mode=cfg["mode"],
                 motion=cfg["motion"],
                 profile_id=cfg.get("profile_id"),
+                # sudo 密码与 SSH 密码可能不同（车上 SSH 是 sunrise，
+                # sudo 是 ros）。从 config 取，让将来能在界面里配。
+                sudo_password=cfg.get("sudo_password") or "ros",
                 tool_name="tb-verify-ui",
                 pause_for_ground=pause_for_ground if cfg["motion"] == "full" else None,
                 on_output=self.output.emit,
@@ -158,12 +161,14 @@ class TestWorker(QThread):
 # 主窗口
 # ---------------------------------------------------------------------------
 
-class UnplugWaitWorker(QThread):
-    """等用户拔掉 USB-C 线。
+class UnplugCheckWorker(QThread):
+    """用户点了「已拔线」之后的一次短确认。
 
     判据是有线地址 192.168.128.10 不再可达。
+    与轮询不同：用户已经在弹窗里确认拔了线，这里只等网卡从系统消失
+    （几百毫秒到几秒），不长时间无人值守探测。
     注意这不能区分「拔线」和「车断电」—— 两者都不可达，
-    所以超时后不报错，把判断交给用户（界面会问要不要继续）。
+    所以失败不报错，把判断交给用户（界面会问要不要继续）。
     """
 
     done = pyqtSignal(dict)
@@ -174,7 +179,7 @@ class UnplugWaitWorker(QThread):
 
     def run(self) -> None:
         try:
-            unplugged = conn.wait_for_unplug(timeout=60)
+            unplugged = conn.verify_unplugged(grace_seconds=6.0)
             self.done.emit({"unplugged": unplugged, "ip": self._ip})
         except Exception as exc:
             self.done.emit({"error": f"{type(exc).__name__}: {exc}", "ip": self._ip})
@@ -311,6 +316,104 @@ class WiredSetupWorker(QThread):
                 pass
 
 
+class CodeSyncWorker(QThread):
+    """对车上仓库执行 git fetch，并列出与远端的差异。
+
+    只做 fetch —— 它只写 .git/refs/remotes，不动工作区、不影响运行中的节点。
+    **不执行 pull / checkout / merge**：车上带未提交的适配改动
+    （底盘类型 ackermann、波特率 115200、ackermann_msgs 依赖），
+    切分支会丢掉它们，车就跑不起来了。
+    """
+
+    output = pyqtSignal(str)
+    done = pyqtSignal(str, bool)     # (差异摘要, 是否全部成功)
+
+    def __init__(self, host: str, user: str, password: str,
+                 profile_id=None, parent=None):
+        super().__init__(parent)
+        self._host = host
+        self._user = user
+        self._password = password
+        self._profile_id = profile_id
+
+    def run(self) -> None:
+        from core import profile as product_profile
+        from core.ssh import Remote
+
+        lines = []
+        ok = True
+        remote = None
+        try:
+            profile = product_profile.load(self._profile_id)
+            repos = profile.ros.repos or []
+            ws = profile.ros.workspace
+
+            remote = Remote(self._host, self._user, self._password)
+            remote.connect()
+
+            for repo in repos:
+                path = f"{ws}/src/{repo}"
+                self.output.emit(f"  {repo}: git fetch …")
+                res = remote.run(
+                    f"cd {path} 2>/dev/null || exit 3; "
+                    "timeout 40 git fetch origin 2>&1 | tail -3",
+                    timeout=90, record=False,
+                )
+                if not res.ok:
+                    ok = False
+                    lines.append(f"{repo}: fetch 失败（远端不可达或无权限）")
+                    continue
+
+                info = remote.run(
+                    f"cd {path} 2>/dev/null || exit 3\n"
+                    'echo "BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"\n'
+                    "echo \"SHORT=$(git log -1 --format='%h %s' --date=short 2>/dev/null)\"\n"
+                    "echo '---'\n"
+                    "git status --short 2>/dev/null | wc -l\n"
+                    "git rev-list --count HEAD 2>/dev/null\n",
+                    timeout=30, record=False,
+                ).stdout or ""
+                branch = ""
+                short = ""
+                dirty = 0
+                for ln in info.splitlines():
+                    if ln.startswith("BRANCH="):
+                        branch = ln[7:].strip()
+                    elif ln.startswith("SHORT="):
+                        short = ln[6:].strip()
+                # 未提交改动数：first line after ---
+                after = info.partition("---")[2].strip().splitlines()
+                if after:
+                    try:
+                        dirty = int(after[0].strip())
+                    except ValueError:
+                        dirty = 0
+
+                lines.append(
+                    f"{repo}: {branch} @ {short}"
+                    + (f"，{dirty} 项未提交改动" if dirty else "，工作区干净")
+                )
+                self.output.emit(f"  {repo}: 已更新远端引用")
+
+        except Exception as exc:
+            ok = False
+            lines.append(f"检查失败：{type(exc).__name__}: {exc}")
+        finally:
+            if remote is not None:
+                try:
+                    remote.close()
+                except Exception:
+                    pass
+
+        lines.append("")
+        lines.append("说明：本次只执行了 git fetch（更新 .git 里的远端引用），")
+        lines.append("没有改动工作区，也没有切分支 —— 车上代码现在还是原样。")
+        lines.append("")
+        lines.append("如果要真正同步到上游版本，需要人工确认后单独操作：")
+        lines.append("先备份车上未提交的适配改动，再切分支并重新编译。")
+        self.done.emit("\n".join(lines), ok)
+
+
 class CleanupWorker(QThread):
     """后台清理车上使用痕迹。
 
@@ -327,6 +430,7 @@ class CleanupWorker(QThread):
 
     def run(self) -> None:
         from checks import traces
+        from core import profile as product_profile
 
         cfg = self._config
         remote = None
@@ -343,6 +447,29 @@ class CleanupWorker(QThread):
             data = traces.cleanup(
                 ctx, keep_bash_history=self._keep_history
             )
+
+            # 清理完必须**重算第 11 项**，否则界面/report 还挂着清理前的
+            # 快照 —— 用户点了按钮、痕迹也清了，卡片却仍是「建议清理」。
+            # 2026-11-17 用户实测反馈的就是这个。
+            if not data.get("error"):
+                try:
+                    prof = product_profile.load(cfg.get("profile_id"))
+                    ctx.baseline = prof.baseline
+                    ctx.profile = prof
+                    # after_cleanup=True：摘要不再提示「请点清理按钮」
+                    # （用户刚点过，再提示像是没生效 —— R18-6）
+                    data["check"] = traces.run(ctx, after_cleanup=True)
+                except Exception as exc:
+                    data["rerun_error"] = f"{type(exc).__name__}: {exc}"
+
+            # 把本次清理 + 复检用过的命令带回去，追加到 raw.log。
+            # 否则报告里第 11 项的新数值在 raw.log 里找不到出处
+            # （D9 要求每个数值可回溯）—— 2026-11-17 审查 R18-3。
+            data["history"] = [
+                {"cmd": h.command, "exit": h.exit_code,
+                 "out": h.stdout, "err": h.stderr}
+                for h in (remote.history or [])
+            ]
         except Exception as exc:
             data = {"error": f"{type(exc).__name__}: {exc}"}
         finally:
@@ -374,7 +501,8 @@ class MainWindow(QMainWindow):
         self._last_config: dict | None = None
         self._cleaner = None
         self._wired_worker = None
-        self._wait_unplug_worker = None
+        self._sync_worker = None
+        self._unplug_worker = None
 
         _title = (self.profile.name if self.profile else "产品") + " 整车测试"
         self.setWindowTitle(_title)
@@ -600,9 +728,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.full_motion)
 
         hint = QLabel(
-            "不勾选微动则第 18 项记为未验证。\n"
+            "不勾选微动则第 20 项记为未验证。\n"
             "完整运动测试的落地段会让车左转、右转各一整圈，\n"
-            "需要约 2.5 m × 2.5 m 开阔平地。"
+            "需要约 4 m × 4 m 开阔平地。"
         )
         hint.setObjectName("HeaderSub")
         hint.setWordWrap(True)
@@ -715,15 +843,24 @@ class MainWindow(QMainWindow):
         self.view_btn.clicked.connect(self.open_report)
         layout.addWidget(self.view_btn)
 
-        # 人工检测项：打开 report.html，在那里打勾（勾选状态会保存）
-        self.manual_btn = QPushButton("人工检测项")
-        self.manual_btn.setObjectName("Ghost")
-        self.manual_btn.setEnabled(False)
-        self.manual_btn.setToolTip(
-            "打开报告：逐条勾选人工确认项、「确认接受」告警项，并在报告里下载 PDF"
+        # 「人工检测项」按钮已于 2026-11-10 删除：
+        # 它只是跳到 report.html 的 #manual 锚点，而「查看报告」已经能打开同一份
+        # 报告，勾选与 PDF 下载都在报告页面内完成，这个入口是多余的。
+        # 实测点击无反应（系统未接管 file:// 的 fragment 跳转），留着只会误导。
+        # 报告里的「需要人工现场确认的项目」一节保留 —— 它是人工复核与
+        # 「确认接受」告警项的唯一载体，删按钮不等于删功能。
+
+        # 检查代码更新：只做 git fetch + 展示差异，绝不自动 checkout/pull。
+        # 为什么不做自动同步：车上带未提交的适配改动（ackermann/115200），
+        # 切分支会丢掉它们，车就跑不起来了。
+        self.sync_btn = QPushButton("检查代码更新")
+        self.sync_btn.setObjectName("Ghost")
+        self.sync_btn.setToolTip(
+            "对车上仓库执行 git fetch（只更新 .git，不动工作区），"
+            "然后列出本地与远端的差异"
         )
-        self.manual_btn.clicked.connect(self.open_manual_check)
-        layout.addWidget(self.manual_btn)
+        self.sync_btn.clicked.connect(self.check_code_updates)
+        layout.addWidget(self.sync_btn)
 
         # 清理使用记录：删掉车上 ROS 日志 / bash_history / .viminfo
         self.clean_btn = QPushButton("清理使用记录")
@@ -870,47 +1007,75 @@ class MainWindow(QMainWindow):
         self._wifi_ip = ip
         self._log(f"车辆 WiFi：{ssid} → {ip}")
 
-        # 提示拔线
-        reply = QMessageBox.question(
-            self, "请拔掉 USB-C 线",
+        # 提示拔线：等用户在弹窗里确认，再做一次短确认。
+        # 不后台轮询 —— 轮询会每隔一秒起一个 ping 子进程，黑窗频闪。
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("请拔掉 USB-C 线")
+        box.setText(
             f"车辆已连上 WiFi「{ssid}」\n"
             f"WiFi IP：{ip}\n\n"
-            f"现在请拔掉电脑与车机之间的 USB-C 线。\n"
-            f"拔掉后程序会自动检测并开始测试。\n\n"
-            f"（拔线是为了验证：不依赖有线也能连上，\n"
-            f" 否则交付后远程连不上会很难排查）",
-            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Ok,
+            f"现在请拔掉电脑与车机之间的 USB-C 线，\n"
+            f"拔好后点下面的「已拔线」。"
         )
-        if reply != QMessageBox.Ok:
+        box.setInformativeText(
+            "拔线是为了验证：不依赖有线也能连上，\n"
+            "否则交付后远程连不上会很难排查。"
+        )
+        confirm_btn = box.addButton("已拔线", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is not confirm_btn:
             self._log("用户取消拔线，流程结束")
             return
 
-        self._log(f"等待拔线…（目标 {ip} 仍然可达即视为未拔）")
+        self._start_unplug_check()
+
+    def _start_unplug_check(self) -> None:
+        """用户确认拔线后的一次短确认（几秒，不轮询）。"""
         self.start_btn.setEnabled(False)
-        self._wait_unplug_worker = UnplugWaitWorker(ip, self)
-        self._wait_unplug_worker.done.connect(self._on_unplug_done)
-        self._wait_unplug_worker.start()
+        self._log(
+            f"已确认拔线，正在校验"
+            f"（{conn.WIRED_CAR_IP} 数秒内仍可达会继续等）"
+        )
+        self._unplug_worker = UnplugCheckWorker(self._wifi_ip, self)
+        self._unplug_worker.done.connect(self._on_unplug_done)
+        self._unplug_worker.start()
 
     def _on_unplug_done(self, data: dict) -> None:
-        self.start_btn.setEnabled(True)
         if data.get("error"):
+            self.start_btn.setEnabled(True)
             self._log(f"⚠ {data['error']}")
-            QMessageBox.warning(self, "拔线检测", str(data["error"]))
+            QMessageBox.warning(self, "拔线校验", str(data["error"]))
             return
+
         if not data.get("unplugged"):
-            reply = QMessageBox.question(
-                self, "仍未检测到拔线",
-                f"60 秒内 {conn.WIRED_CAR_IP} 仍然可达。\n\n"
-                f"可能原因：\n"
-                f"  · 线还没拔\n"
-                f"  · 电脑上有其它路由到该网段\n\n"
-                f"要用 WiFi IP {data.get('ip', '')} 继续吗？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("未检测到拔线")
+            box.setText(f"{conn.WIRED_CAR_IP} 仍然可达，有线可能还连着。")
+            box.setInformativeText(
+                "可能原因：\n"
+                "  · 线还没拔（或拔的不是车机这一端）\n"
+                "  · 电脑上有其它路由到 192.168.128.0/24\n\n"
+                f"要改用 WiFi 地址 {data.get('ip', '')} 继续吗？"
             )
-            if reply != QMessageBox.Yes:
+            retry_btn = box.addButton("再检测一次", QMessageBox.AcceptRole)
+            keep_btn = box.addButton("仍然继续", QMessageBox.ActionRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked is retry_btn:
+                self._start_unplug_check()
                 return
+            if clicked is not keep_btn:
+                self.start_btn.setEnabled(True)
+                self._log("用户取消：未检测到拔线")
+                return
+
+        self.start_btn.setEnabled(True)
         self._log(f"✅ 有线已断开，改用 WiFi 地址 {data.get('ip', '')} 开始检测")
-        self._launch_test(data.get("ip", self._wifi_ip))
+        self._launch_test(data.get("ip") or self._wifi_ip)
 
     def _launch_test(self, host: str, profile_id: str | None = None) -> None:
         """真正启动检测。有线/无线流程最终都汇到这里。"""
@@ -939,7 +1104,7 @@ class MainWindow(QMainWindow):
                 "  · 遥控器在手，可随时接管\n"
                 "  · 车轮已离地（若只做微脉冲可架空）\n"
                 + ("  · 落地段会让车左转、右转各一整圈，\n"
-                   "    需要约 2.5 m × 2.5 m 开阔平地，周围无人无障碍\n"
+                   "    需要约 4 m × 4 m 开阔平地（含滑移余量），周围无人无障碍\n"
                    if full_motion else
                    "  · 车辆周围 1 米内无人、无障碍\n")
                 + "\n确认继续？",
@@ -976,6 +1141,9 @@ class MainWindow(QMainWindow):
             "answers": answers,
             "profile_id": profile_id or (self.profile.id if self.profile else None),
             "conn_mode": self.conn_mode,
+            # 目前没有独立输入框，沿用车辆通用默认值。
+            # 将来加输入框时只需改这里 + 界面上多一个 QLineEdit。
+            "sudo_password": "ros",
         }
 
         # 重置界面
@@ -986,6 +1154,12 @@ class MainWindow(QMainWindow):
         self.counter_label.setText(f"0 / {total}")
         self.report = None
         self.view_btn.setEnabled(False)
+        # 关键：判定标签必须一并重置。
+        # 它只在初始化和 _on_finished 里被写，不重置的话：
+        # 上一轮的「判定：具备交付条件」绿字会一直挂在屏幕上，
+        # 直到本轮跑完才刷新 —— 多车连续测试时看到的全是上一台车的结论。
+        self.verdict_label.setText("尚未开始")
+        self.verdict_label.setStyleSheet("font-size: 15px; font-weight: 600;")
         # 新一轮：清掉上一轮的取消标志与残留确认框
         self._cancel_flag = False
         if self._ground_dialog is not None:
@@ -995,6 +1169,10 @@ class MainWindow(QMainWindow):
                 pass
             self._ground_dialog = None
         self.open_btn.setEnabled(False)
+        # 检测期间锁住左侧配置：IP/账号/模式/运动选项都不应该能改。
+        # config 已在上面快照过，改了也不会生效，
+        # 但用户会以为改了 —— 下一步点「清理使用记录」时用的还是旧值。
+        self._set_config_editable(False)
         self._log(f"开始检测：{host}")
 
         self._last_config = dict(config)
@@ -1104,12 +1282,16 @@ class MainWindow(QMainWindow):
         dialog = QMessageBox(self)
         dialog.setWindowTitle("架空段已通过")
         dialog.setIcon(QMessageBox.Information)
+        # 不用 `<strong>`：Qt 的富文本子集不认这个标签，会原样显示
+        # （2026-11-10 用户看到「并<strong>左转…」）。用纯文本 + 分隔符强调。
         dialog.setText(
             "架空段已通过。\n\n"
             "把车放到开阔平地、轮子着地。\n\n"
-            "落地段会让车前进后退、左右转向，"
-            "并<strong>左转、右转各转一整圈</strong>做航向互校。\n"
-            "请确认周围约 <strong>2.5 m × 2.5 m</strong> 内无人无障碍。\n\n"
+            "落地段会让车前进后退、左右转向，\n"
+            "并左转、右转各转一整圈做航向互校。\n\n"
+            "场地要求：约 4 m × 4 m 无人无障碍。\n"
+            "（纯圆弧只需 1.8 m，但四驱同速转弯必然打滑，\n"
+            "  实测转一圈会偏离起点 1.1~1.3 m，所以要多留空间。）\n\n"
             "放好后点「继续落地段」；不需要则点「跳过」。"
         )
         continue_btn = dialog.addButton("继续落地段", QMessageBox.AcceptRole)
@@ -1128,6 +1310,29 @@ class MainWindow(QMainWindow):
         self._ground_dialog = dialog
         dialog.show()
 
+    def _paint_verdict(self) -> None:
+        """按当前 report 重画判定标签。
+
+        颜色直接用 core 的判定（verdict_class），不在 UI 层重写一份 ——
+        之前手写三档（failed/warned/其它→绿）把「中止」显示成了绿色，
+        正是 core 早已修掉的 bug。
+
+        抽成方法的原因：清理使用记录后第 11 项会重新检测、判定可能
+        从「告警」变回「可交付」，那时也要重画。
+        """
+        if self.report is None:
+            return
+        c = palette(self.theme)
+        color = {
+            "good": c["pass"],
+            "warn": c["warn"],
+            "bad": c["fail"],
+        }.get(self.report.verdict_class, c["text_muted"])
+        self.verdict_label.setStyleSheet(
+            f"font-size: 15px; font-weight: 600; color: {color};"
+        )
+        self.verdict_label.setText(f"判定：{self.report.verdict}")
+
     def _on_finished(self, report: Report, record_dir: str) -> None:
         self.report = report
 
@@ -1141,25 +1346,12 @@ class MainWindow(QMainWindow):
         self.progress.setValue(done)
         self.counter_label.setText(f"{done} / {len(self.cards)}")
 
-        # 颜色直接用 core 的判定，不在 UI 层重写一份。
-        # 之前手写了三档（failed/warned/其它→绿），
-        # 结果把「中止」显示成绿色——正是 core 早已修掉的 bug。
-        c = palette(self.theme)
-        color = {
-            "good": c["pass"],
-            "warn": c["warn"],
-            "bad": c["fail"],
-        }.get(report.verdict_class, c["text_muted"])
-        self.verdict_label.setStyleSheet(
-            f"font-size: 15px; font-weight: 600; color: {color};"
-        )
-        self.verdict_label.setText(f"判定：{report.verdict}")
+        self._paint_verdict()
 
         if record_dir:
             self.record_dir = Path(record_dir)
             self.view_btn.setEnabled(True)
             self.open_btn.setEnabled(True)
-            self.manual_btn.setEnabled(True)
             self._log(f"报告已生成：{self.record_dir}")
 
         # 清理按钮只要有过一次可用的连接参数就放开——
@@ -1195,10 +1387,29 @@ class MainWindow(QMainWindow):
 
         self._cleanup_after_run()
 
+    def _set_config_editable(self, editable: bool) -> None:
+        """检测期间锁定左侧配置面板。
+
+        为什么要锁：`_launch_test` 已经把 config 快照下来了，
+        检测中改界面不会影响本次运行，但用户会以为改了。
+        而「清理使用记录」用的是 `_last_config`，也是旧值 ——
+        用户改了 IP 再点清理，清的还是上一台车。
+        """
+        for widget in (self.host_edit, self.user_edit, self.pass_edit,
+                       self.mode_combo, self.esc_check, self.ground_check,
+                       self.allow_pulse, self.full_motion):
+            widget.setEnabled(editable)
+        # 连接模式开关也一并锁住
+        switch = getattr(self, "mode_switch", None)
+        if switch is not None:
+            switch.setEnabled(editable)
+
     def _cleanup_after_run(self) -> None:
         """每一轮结束后的共同收尾。"""
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        # 解锁左侧配置：检测结束（成功/失败/中止）都要恢复
+        self._set_config_editable(True)
         # 关掉可能还在显示的落地确认框
         if self._ground_dialog is not None:
             try:
@@ -1227,32 +1438,63 @@ class MainWindow(QMainWindow):
         import os
         os.startfile(str(self.record_dir))  # noqa: S606
 
-    # -- 人工项 / 清理 / PDF ----------------------------------------------
+    # -- 清理 -------------------------------------------------------------
 
-    def open_manual_check(self) -> None:
-        """打开报告并直接定位到「需要人工确认的项目」。
+    def check_code_updates(self) -> None:
+        """对车上仓库执行 git fetch，列出与远端的差异。
 
-        用默认浏览器打开，而不是内置窗口：
-        - 报告里勾选状态存在浏览器 localStorage，下次打开还在
-        - 「下载 PDF」按钮在报告内部，用浏览器自己的打印转 PDF，
-          勾选状态天然带进 PDF（内置 QWebEngine 是独立 profile，
-          拿不到浏览器里勾的东西，这是 2026-11-03 审查指出的问题）
+        **只读 .git，不动工作区。** 不做 checkout / pull / merge ——
+        车上带着未提交的适配改动（底盘类型、波特率、依赖），
+        切分支会丢掉它们，车直接跑不起来。
+
+        完整的差异分析见 .codewhale/review/CODE_SYNC_COMPARISON.md。
         """
-        if self.record_dir is None:
+        host = self.host_edit.text().strip()
+        if not host or not self._valid_host(host):
+            QMessageBox.warning(self, "缺少信息",
+                                "请先填写正确的车辆 IP。")
             return
-        html = self.record_dir / "report.html"
-        if not html.exists():
-            QMessageBox.warning(
-                self, "报告不存在",
-                f"没有找到 {html}。\n请先完成一次检测。",
-            )
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.information(self, "正在检测",
+                                    "检测进行中，请等结束或先停止。")
             return
-        from PyQt5.QtCore import QUrl
-        from PyQt5.QtGui import QDesktopServices
+        if self._sync_worker is not None and self._sync_worker.isRunning():
+            return
 
-        url = QUrl.fromLocalFile(str(html))
-        url.setFragment("manual")
-        QDesktopServices.openUrl(url)
+        self.sync_btn.setEnabled(False)
+        self._log("检查代码更新：对车上仓库执行 git fetch（不会改动工作区）…")
+        self._sync_worker = CodeSyncWorker(
+            host, self.user_edit.text().strip() or "sunrise",
+            self.pass_edit.text() or "sunrise",
+            self.profile.id if self.profile else None,
+        )
+        self._sync_worker.output.connect(self._on_output)
+        self._sync_worker.done.connect(self._on_code_sync_done)
+        self._sync_worker.start()
+
+    def _on_code_sync_done(self, summary: str, ok: bool) -> None:
+        self.sync_btn.setEnabled(True)
+        self._log("代码检查完成。")
+        box = QMessageBox(self)
+        box.setWindowTitle("代码更新检查")
+        box.setIcon(QMessageBox.Information if ok else QMessageBox.Warning)
+        box.setText("已执行 git fetch（未改动工作区）")
+        box.setDetailedText(summary)
+        box.setStandardButtons(QMessageBox.Ok)
+        box.exec_()
+        if self._sync_worker is not None:
+            self._sync_worker.deleteLater()
+            self._sync_worker = None
+
+    def _hist_warn_lines(self) -> int:
+        """第 11 项的 bash_history 告警阈值，用于对话框文案。"""
+        try:
+            if self.profile is not None:
+                return int(self.profile.baseline.get("traces", {})
+                           .get("bash_history_lines_warn", 800))
+        except Exception:
+            pass
+        return 800
 
     def cleanup_traces(self) -> None:
         """手动清理车上使用痕迹。"""
@@ -1272,23 +1514,49 @@ class MainWindow(QMainWindow):
         if self._cleaner is not None and self._cleaner.isRunning():
             return
 
-        reply = QMessageBox.question(
-            self, "确认清理",
-            f"将删除 {cfg['host']} 上的以下内容：\n\n"
+        # keep_bash_history 从产品配置读（原来硬编码 True，
+        # 与 baseline 的 keep_bash_history 脱节 —— 用户改了配置也不生效）。
+        keep_hist = True
+        try:
+            if self.profile is not None:
+                keep_hist = bool(
+                    self.profile.baseline.get("traces", {})
+                    .get("keep_bash_history", True))
+        except Exception:
+            pass
+
+        box = QMessageBox(self)
+        box.setWindowTitle("确认清理")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(
+            f"将删除 {cfg['host']} 上的：\n\n"
             "  · ~/.ros/log 下的全部 ROS 日志\n"
             "  · ~/.viminfo\n\n"
-            "命令历史 ~/.bash_history 会**保留**（现场排查需要）。\n"
-            "  如需一并清空，请在 config/baseline.yaml 里\n"
-            "  把 traces.keep_bash_history 改为 false。\n\n"
-            "删除后不可恢复。确认继续？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            "命令历史 ~/.bash_history 是否一并清空？"
         )
-        if reply != QMessageBox.Yes:
+        box.setInformativeText(
+            "命令历史是现场排查的证据，通常建议保留。\n"
+            "但第 11 项「使用痕迹」在 bash_history 超过 "
+            f"{self._hist_warn_lines()} 行时会报告警 ——\n"
+            "只清日志不清历史，那个告警不会消失。\n\n"
+            "默认按产品配置（traces.keep_bash_history = "
+            f"{'保留' if keep_hist else '清空'}）。\n"
+            "删除后不可恢复。"
+        )
+        keep_btn = box.addButton("只清日志（保留历史）", QMessageBox.AcceptRole)
+        wipe_btn = box.addButton("一并清空历史", QMessageBox.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(wipe_btn if not keep_hist else keep_btn)
+        box.exec_()
+
+        clicked = box.clickedButton()
+        if clicked is cancel_btn:
             return
+        keep_hist = (clicked is keep_btn)
 
         self.clean_btn.setEnabled(False)
-        self._log("清理使用记录…")
-        self._cleaner = CleanupWorker(cfg, keep_history=True, parent=self)
+        self._log(f"清理使用记录（{'保留' if keep_hist else '清空'} bash_history）…")
+        self._cleaner = CleanupWorker(cfg, keep_history=keep_hist, parent=self)
         self._cleaner.done.connect(self._on_cleanup_done)
         self._cleaner.start()
 
@@ -1308,5 +1576,54 @@ class MainWindow(QMainWindow):
             f".viminfo：{'已删除' if data.get('vim_after') == 0 else '仍存在'}"
         )
         self._log("✅ 清理完成：" + message.replace("\n", "；"))
+
+        # 把清理+复检的命令追加到 raw.log，补上出处（R18-3）
+        hist = data.get("history") or []
+        if hist and self.record_dir is not None:
+            try:
+                log = self.record_dir / "raw.log"
+                with log.open("a", encoding="utf-8") as fh:
+                    fh.write("\n## 清理与复检（点「清理使用记录」之后）\n")
+                    for i, h in enumerate(hist, 1):
+                        fh.write(f"\n### [{i}] exit={h['exit']}\n```\n")
+                        fh.write("$ " + h["cmd"] + "\n")
+                        if h.get("out"):
+                            fh.write("--- stdout ---\n" + h["out"].rstrip() + "\n")
+                        if h.get("err"):
+                            fh.write("--- stderr ---\n" + h["err"].rstrip() + "\n")
+                        fh.write("```\n")
+                self._log(f"清理记录已归档到 raw.log（{len(hist)} 条命令）")
+            except Exception as exc:
+                self._log(f"⚠ 写 raw.log 失败：{type(exc).__name__}: {exc}")
+
+        # 用清理后重算的第 11 项结果刷新卡片与报告，
+        # 否则用户清完了、卡片还停在「建议清理」。
+        check = data.get("check")
+        if check is not None:
+            card = self.cards.get(check.number)
+            if card is not None:
+                card.set_result(check.status, check.summary)
+            if self.report is not None:
+                for i, old_item in enumerate(self.report.results):
+                    if old_item.number == check.number:
+                        self.report.results[i] = check
+                        break
+                # 判定可能从「告警」变回「可交付」，一并刷新
+                self._paint_verdict()
+                # 磁盘上的 report.md / report.html 也要重渲染 ——
+                # 那是交付物，不重写的话文件里还是清理前的 WARN。
+                if self.record_dir is not None:
+                    try:
+                        render(self.report, self.record_dir)
+                        self._log("报告已重新生成（含第 "
+                                  f"{check.number} 项最新结果）")
+                    except Exception as exc:
+                        self._log(f"⚠ 报告重生成失败：{type(exc).__name__}: {exc}")
+            message += f"\n\n第 {check.number} 项已重新检测：" \
+                       f"{check.status.value.upper()} — {check.summary}"
+            if data.get("rerun_error"):
+                message += f"\n（重算失败：{data['rerun_error']}）"
+            self._log(f"第 {check.number} 项已刷新：{check.status.value.upper()}")
+
         QMessageBox.information(self, "清理完成", message)
 

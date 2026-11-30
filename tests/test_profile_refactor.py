@@ -29,41 +29,49 @@ def prof():
 
 
 class TestRegistryUnchanged:
-    """检测项清单必须与重构前完全一致。"""
+    """检测项清单的顺序与编号（2026-11-13 重新编号，ADR-0009）。"""
 
-    # 重构前 hardcode 在 runner.py 的 REGISTRY，顺序即执行顺序
+    # 2026-11-13：重新编号，使**编号 = 执行顺序**。
+    # 旧编号是历史遗留：16/17/19 是 static 却编在后面，18 是 motion
+    # 却编在 19 前面，报告里编号跳来跳去。
+    # 新顺序同时满足：
+    #   - static → runtime → motion 的硬依赖
+    #   - 通讯链路前置到 runtime 最前（后续项可参考它的帧统计）
+    #   - IMU 与里程计相邻，紧跟建图链路（两者都靠落地互校转 PASS）
     EXPECTED = [
-        (1,  "网络连通性",        "network",  True,  "static"),
-        (2,  "系统身份",          "identity", False, "static"),
-        (3,  "RustDesk 远程桌面", "rustdesk", False, "static"),
-        (4,  "环境变量",          "envvars",  False, "static"),
-        (5,  "设备节点",          "devices",  False, "static"),
-        (6,  "主控硬件 ID",       "hardware", False, "static"),
-        (7,  "源码一致性",        "source",   False, "static"),
-        (10, "雷达以太网",        "lannet",   False, "static"),
-        (16, "teb 导航插件",      "teb",      False, "static"),
-        (17, "系统健康",          "health",   False, "static"),
-        (19, "使用痕迹",          "traces",   False, "static"),
-        (8,  "IMU",              "imu",      True,  "runtime"),
-        (9,  "激光雷达",          "lidar",    True,  "runtime"),
-        (11, "USB 摄像头",        "camera",   False, "runtime"),
-        (12, "里程计",            "odom",     True,  "runtime"),
-        (13, "TF 树",             "tf",       False, "runtime"),
-        (14, "电池电压",          "voltage",  False, "runtime"),
-        (15, "激光建图链路",      "mapping",  False, "runtime"),
-        (18, "运动控制",          "motion",   False, "motion"),
+        (1,  "网络连通性",         "network",  True,  "static"),
+        (2,  "系统身份",           "identity", False, "static"),
+        (3,  "RustDesk 远程桌面",  "rustdesk", False, "static"),
+        (4,  "环境变量",           "envvars",  False, "static"),
+        (5,  "设备节点",           "devices",  False, "static"),
+        (6,  "主控平台与序列号",   "hardware", True,  "static"),
+        (7,  "源码一致性",         "source",   False, "static"),
+        (8,  "雷达以太网",         "lannet",   False, "static"),
+        (9,  "teb 导航插件",       "teb",      False, "static"),
+        (10, "系统健康",           "health",   False, "static"),
+        (11, "使用痕迹",           "traces",   False, "static"),
+        (12, "通讯链路（协议层）", "protocol", False, "runtime"),
+        (13, "激光雷达",           "lidar",    True,  "runtime"),
+        (14, "USB 摄像头",         "camera",   False, "runtime"),
+        (15, "TF 树",              "tf",       False, "runtime"),
+        (16, "电池电压",           "voltage",  False, "runtime"),
+        (17, "激光建图链路",       "mapping",  False, "runtime"),
+        (18, "IMU",               "imu",      True,  "runtime"),
+        (19, "里程计",             "odom",     True,  "runtime"),
+        (20, "运动控制",           "motion",   False, "motion"),
     ]
 
-    def test_count_is_19(self, prof):
-        assert prof.total_checks == 19
+    def test_count_is_20(self, prof):
+        assert prof.total_checks == 20
 
     def test_items_identical_and_ordered(self, prof):
         actual = [(n, t, m, f, ph) for (n, t, m, _fn, f, ph) in prof.registry()]
         assert actual == self.EXPECTED
 
     def test_fatal_set_unchanged(self, prof):
-        # 关键项：网络、IMU、雷达、里程计
-        assert prof.fatal_numbers() == [1, 8, 9, 12]
+        # 关键项：网络、主控平台、雷达、IMU、里程计
+        # 2026-11-13：主控加入 fatal（平台不对则中止，ADR-0010）
+        assert prof.fatal_numbers() == [1, 6, 13, 18, 19]
 
     def test_numbers_unique(self, prof):
         numbers = prof.check_numbers()
@@ -136,13 +144,17 @@ class TestBaselineUnchanged:
             "frequency", "radar", "imu", "odom", "voltage", "health",
             "traces", "motion", "envvars", "envvars_known_deviations",
             "hardware", "network", "camera", "tf", "mapping",
+            # 2026-11-13：第 3 项自动修复的开关（ADR-0011 / R17-8）
+            "rustdesk",
         }
         assert set(prof.baseline) == expected
 
     def test_voltage_thresholds(self, prof):
         v = prof.baseline_section("voltage")
-        assert v["stop_test_below_v"] == 11.0
         assert v["low_v"] == 11.0
+        # 2026-11-26：stop_test_below_v 已移除 ——
+        # 电压是独立检测项，不再作为运动测试的前置条件。
+        assert "stop_test_below_v" not in v
 
     def test_motion_has_spin_and_safety(self, prof):
         motion = prof.baseline_section("motion")
@@ -375,6 +387,25 @@ class TestVersionConsistency:
     def test_release_doc_exists(self):
         assert (self.ROOT / "RELEASE.md").is_file(), "缺 RELEASE.md（发布流程）"
 
+    def test_release_doc_version_matches_code(self):
+        """RELEASE.md 里的当前版本号必须与 core/__init__.py 一致。
+
+        上游用 ADR 替掉 CHANGELOG 之后，版本号只靠人工同步。
+        这里只钉「两处文字不矛盾」这一件最小的事 —— 不校 tag、不校发布状态，
+        那些得看远端，不是单测能回答的。
+        """
+        import re
+        from core import __version__
+
+        text = (self.ROOT / "RELEASE.md").read_text(encoding="utf-8")
+        # 只看「当前 `x.y.z` 尚未发布」这一句，不扫全文的示例版本号
+        match = re.search(r"当前\s*`(\d+\.\d+\.\d+)`\s*(?:尚未发布|已发布)?", text)
+        assert match, "RELEASE.md 里找不到「当前 `x.y.z` …」句子，无法校验版本一致性"
+        assert match.group(1) == __version__, (
+            f"RELEASE.md 写的是 {match.group(1)}，"
+            f"但 core/__init__.py 是 {__version__} —— 发版时漏改了一个"
+        )
+
     def test_version_reaches_report(self):
         """报告要带上版本号，否则拿到一份报告无法反查是哪版生成的。"""
         from core.verdict import Report
@@ -389,3 +420,189 @@ class TestVersionConsistency:
         src = inspect.getsource(runner.Runner._run_inner)
         assert "self.report.tool_version" in src
 
+
+
+class TestTapEnvInjection:
+    """车端录音目录必须由 tap 段注入，不能混进 env_overrides。
+
+    2026-11-10：第 20 项一直是 SKIP，因为 `ros.tap.enabled` 为 false。
+    开启时需要把录音目录传给车端节点，但**不能放 env_overrides** ——
+    那里的语义是「纠正 env-hooks 的产品变量」，会被第 4 项环境变量检查
+    当作白名单比对，混进去会让那一项报假告警。
+    """
+
+    def test_tap_dir_not_in_env_overrides(self):
+        from core.profile import load
+        prof = load("tianracer_t110_rdk")
+        for key in prof.ros.env_overrides:
+            assert not key.startswith("TIANBOT_"), (
+                f"env_overrides 里混进了非产品变量 {key}；"
+                f"录音目录应由 tap 段注入"
+            )
+
+    def test_enabled_tap_injects_dir_env(self):
+        from core.profile import load
+        prof = load("tianracer_t110_rdk")
+        tap = prof.ros.tap
+        directory = "/tmp/private session"
+        prefix = prof.ros_env_prefix(tap_dir=directory)
+        if tap.enabled:
+            assert f"export {tap.dir_env}=" in prefix, (
+                f"tap 已启用但没注入 {tap.dir_env}，车端不会录音"
+            )
+            assert f"'{directory}'" in prefix
+            assert f"unset {tap.dir_env}" in prof.ros_env_prefix()
+
+    def test_disabled_tap_injects_nothing(self):
+        """关闭时不能注入 —— 否则车端会一直写文件。"""
+        import dataclasses
+        from core.profile import load
+        prof = load("tianracer_t110_rdk")
+        if not prof.ros.tap.enabled:
+            return      # 本产品已启用，跳过
+        old = prof.ros.tap
+        prof.ros.tap = dataclasses.replace(old, enabled=False)
+        try:
+            assert "unset TIANBOT_TAP_DIR" in prof.ros_env_prefix(tap_dir="/tmp/example")
+        finally:
+            prof.ros.tap = old
+
+    def test_tap_log_dir_matches_dir_env_value(self):
+        """路径要一致：第 20 项按 log_dir 读文件，车端按同一个值写。"""
+        from core.profile import load
+        prof = load("tianracer_t110_rdk")
+        tap = prof.ros.tap
+        assert tap.log_dir.startswith("/")
+        assert tap.dir_env == "TIANBOT_TAP_DIR", (
+            "环境变量名要与车端补丁 getenv 的参数一致"
+        )
+
+
+class TestNoHardcodedNumbers:
+    """编号只能有一个来源：profile.yaml。
+
+    2026-11-13 重编号时（ADR-0009），runner.py 里 4 处硬编码编号没跟着改：
+      - `r.number == 19` 找「使用痕迹」，而 19 变成了里程计
+        → 清理结果写进里程计，甚至能把致命项改成 WARN
+      - 两处 `number=8, title="IMU"`，而 8 变成了雷达以太网
+        → 报告里出现两个第 8 项，且编号倒退
+    这一组测试用 AST 扫，防止同类问题再犯。
+    """
+
+    def test_runner_has_no_literal_number_in_checkresult(self):
+        import ast
+        from pathlib import Path
+        src = (Path(__file__).resolve().parent.parent
+               / "core" / "runner.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        bad = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+            if name != "CheckResult":
+                continue
+            # 唯一豁免：profile 还没加载成功时的「加载产品配置」入口错误。
+            # 那种情况查不到 spec，只能是字面量 1。
+            titles = {kw.arg: kw.value for kw in node.keywords}
+            title_node = titles.get("title")
+            exempt = (isinstance(title_node, ast.Constant)
+                      and title_node.value == "加载产品配置")
+            if exempt:
+                continue
+            for kw in node.keywords:
+                if kw.arg == "number" and isinstance(kw.value, ast.Constant):
+                    if isinstance(kw.value.value, int):
+                        bad.append(f"line {node.lineno}: number={kw.value.value}")
+        assert not bad, (
+            "core/runner.py 里出现字面量编号，重编号时会漏改：\n"
+            + "\n".join(bad)
+            + "\n改用 self._spec_of('<module>').number"
+        )
+
+    def test_runner_does_not_compare_number_to_literal(self):
+        """`r.number == <字面量>` 也是硬编码，同样会漏改。"""
+        import ast
+        from pathlib import Path
+        src = (Path(__file__).resolve().parent.parent
+               / "core" / "runner.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        bad = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            left = node.left
+            if not (isinstance(left, ast.Attribute) and left.attr == "number"):
+                continue
+            for comp in node.comparators:
+                if isinstance(comp, ast.Constant) and isinstance(comp.value, int):
+                    bad.append(f"line {node.lineno}: .number == {comp.value}")
+        assert not bad, (
+            "core/runner.py 里按字面量编号查找检测项：\n" + "\n".join(bad)
+        )
+
+    def test_spec_of_resolves_by_module(self):
+        """self._spec_of('traces') 必须返回使用痕迹那一条。"""
+        from core.profile import load
+        prof = load("tianracer_t110_rdk")
+        spec = next((s for s in prof.checks if s.module == "traces"), None)
+        assert spec is not None
+        assert spec.title == "使用痕迹"
+        # 使用痕迹现在是 11，不是 19
+        assert spec.number == 11, spec.number
+        # 19 应该是里程计
+        odom = next(s for s in prof.checks if s.module == "odom")
+        assert odom.number == 19
+
+
+class TestModuleNumberMatchesProfile:
+    """每个 check 模块里的 CheckResult 编号必须与 profile.yaml 一致。
+
+    R17-9 / R18-5：重编号时 20 个模块要逐个手改，漏一个不会有任何
+    测试报错 —— 报告会出现两个同号项，与 R17-3 完全同型。
+    这里用 AST 静态比对，不跑真检测，成本最低。
+    """
+
+    def test_every_module_declares_matching_number_and_title(self, prof):
+        import ast
+        import inspect
+        import importlib
+        from pathlib import Path
+
+        problems = []
+        for spec in prof.checks:
+            mod = importlib.import_module(f"checks.{spec.module}")
+            src = Path(inspect.getfile(mod)).read_text(encoding="utf-8")
+            tree = ast.parse(src)
+
+            found = None
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+                if name != "CheckResult":
+                    continue
+                kw = {k.arg: k.value for k in node.keywords}
+                num = kw.get("number")
+                if isinstance(num, ast.Constant) and isinstance(num.value, int):
+                    title = kw.get("title")
+                    found = (
+                        num.value,
+                        title.value if isinstance(title, ast.Constant) else None,
+                    )
+                    break
+
+            if found is None:
+                problems.append(f"{spec.module}: 找不到字面量 number=")
+                continue
+            num, title = found
+            if num != spec.number:
+                problems.append(
+                    f"{spec.module}: 模块写 number={num}，profile 是 {spec.number}")
+            if title is not None and title != spec.title:
+                problems.append(
+                    f"{spec.module}: 模块写 title={title!r}，profile 是 {spec.title!r}")
+
+        assert not problems, "编号/标题与 profile.yaml 不一致：\n" + "\n".join(problems)

@@ -1,4 +1,4 @@
-# =============================================================================
+﻿# =============================================================================
 # 新产品模板
 #
 # 用法：把整个 _template 目录复制成 products/<你的产品id>/，然后改下面的值。
@@ -31,10 +31,32 @@ ros:
 
   maps_dir: src/your_pkg/maps   # 地图目录（相对 workspace）
 
+  # 底层采集（可选）。启用后能拿到协议层诊断；不启用时第 20 项判 SKIP。
+  # 串口与波特率从 env_overrides 的 *_BASE_PORT / *_BASE_BAUDRATE 取，
+  # 不要在这里重复写一份。
+  tap:
+    enabled: false
+    port_env: YOUR_BASE_PORT
+    baudrate_env: YOUR_BASE_BAUDRATE
+    log_dir: /tmp/tap
+    max_log_mb: 32
+
   # 参与「源码一致性」检查的仓库（相对 <workspace>/src）
   # 留空则该检测项判 SKIP 并说明原因
   repos:
     - your_repo
+
+  # 交付镜像自带的车端改动所在分支（可选）。{仓库名: 分支名}
+  #
+  # 第 7 项把「本地分支未推送」判 FAIL，因为换一台车就复现不出来。
+  # 但如果本产品交付时就带车端补丁（装在某个本地分支上），那些分支
+  # 在每台车上都未推送 —— 全判 FAIL 会让整条产品线永远不可交付。
+  #
+  # 声明过的：单列一行「已声明的本地分支」，判 WARN（可见、不阻断）。
+  # 没声明的：仍判 FAIL。写错仓库名不生效，不做事后猜测。
+  #
+  # allowed_local_branches:
+  #   your_repo: feat/your-patch-branch
 
   # 环境变量前缀。第 4 项按它 `env | grep '^PREFIX'` 过滤。
   # 产品没有环境变量时留空（第 4 项会判 SKIP，不会报错）。
@@ -94,6 +116,8 @@ checks:
     - {number: 2,  title: 系统身份,     module: identity, phase: static}
     - {number: 5,  title: 设备节点,     module: devices,  phase: static}
     - {number: 17, title: 系统健康,     module: health,   phase: static}
+    # 协议层（可选）：需启用 ros.tap 才有数据，否则自动判 SKIP。
+    - {number: 20, title: 通讯链路（协议层）, module: protocol, phase: runtime}
     # 按产品实际能力增删。不需要的模块直接不列。
 
 # -----------------------------------------------------------------------------

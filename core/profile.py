@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import copy
+import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -37,6 +39,36 @@ PHASES = ("static", "runtime", "motion")
 
 class ProfileError(Exception):
     """profile 配置有问题。消息必须能让人直接定位到哪个文件的哪个字段。"""
+
+
+@dataclass
+class TapConfig:
+    """串口协议采集（第 12 项）的配置。
+
+    可选段。缺省 ``enabled=False``。
+
+    这里刻意用一个**显式开关**，而不是「看车上日志文件在不在」：
+    第 12 项判的是「本次采集的链路质量」，而日志文件可能是上一次
+    采集的残留。没有开关就无法区分两者，会把旧数据当本次结果判 PASS
+    —— 那是伪验证，比 SKIP 更危险。
+
+    缺字段不报错，与「阈值不兜底」的原则不冲突：阈值兜底会静默
+    改变判定标准；而这里缺了只会让本项判 SKIP，是安全方向。
+    """
+
+    enabled: bool = False
+    port_env: str = ""
+    baudrate_env: str = ""
+    log_dir: str = "/tmp/tap"
+    max_log_mb: int = 32
+    # 车端录音目录的环境变量名。车端补丁读这个变量决定往哪写。
+    # 用 TIANBOT_ 前缀而不是产品的 TIANRACER_：tianbot_core 服务多种车型，
+    # 录音是它的通用能力，不该绑在某个产品前缀上。
+    dir_env: str = "TIANBOT_TAP_DIR"
+
+    def log_path(self, name: str) -> str:
+        """某个方向的日志绝对路径。"""
+        return f"{self.log_dir.rstrip('/')}/{name}"
 
 
 @dataclass
@@ -58,6 +90,39 @@ class RosConfig:
     maps_dir: str = ""
     # 参与「源码一致性」检查的仓库目录名（相对 <workspace>/src）
     repos: List[str] = field(default_factory=list)
+    # 交付镜像自带的车端改动所在分支。{仓库名: 分支名}。
+    #
+    # 背景：第 7 项把「本地分支未推送」判 FAIL，因为换一台车就复现不出来。
+    # 但车端补丁（串口录音）本身就是装在本地分支上的，这类分支在每个
+    # 已装补丁的车上都未推送 —— 全判 FAIL 会让整条产品线永远不可交付，
+    # 第 7 项也就没人看了。
+    #
+    # 所以：声明过的分支单列一行、判 WARN（可见但不阻断）；
+    # 没声明的分支仍判 FAIL。可复现的要求还在，只是把「已知的交付内容」
+    # 与「随手改的本地分支」区分开。
+    #
+    # 写错仓库名不生效，会回到 FAIL —— 不做事后猜测。
+    allowed_local_branches: Dict[str, str] = field(default_factory=dict)
+
+    # 已确认等价的本地/上游分叉（2026-11-13，ADR-0009 后续）。
+    # 背景：车上 tianbot_core 与远端 dev 各自实现了 raw mode 修复 + 串口录音，
+    # 内容等价（差异只有注释语言），但 git 层面是「领先 2 / 落后 3」。
+    # 第 7 项会把这种分叉报成 WARN，让人以为车上是老代码。
+    #
+    # 声明后：本地领先的提交 ⊆ local_commits 且落后的 ⊆ remote_commits
+    #        → 判 PASS「已确认等价分叉」
+    # 出现任何不在列表里的新提交 → 仍报 WARN（上游有新东西 / 本地有新改动）。
+    #
+    # 形如：{仓库名: {reason, verified_at, local_commits, remote_commits}}
+    known_divergences: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    # 第 7 项的「已知可接受」项（2026-11-13）。
+    # accept_unreachable: remote 不可达但已知可接受的仓库（如 SSH 无 key）。
+    # accept_dirty: 未提交改动属于现场适配，不作为告警。
+    # 两者都只是「降噪」—— 具体情况仍会逐条写进报告 detail，
+    # 不会隐藏任何信息。
+    accept_unreachable: List[str] = field(default_factory=list)
+    accept_dirty: bool = False
     # 报告里要额外展示父节点的 frame（可选）。
     # 这些是「看着有用」而非「必需」的，缺了不报错，只是不显示。
     display_frames: List[str] = field(default_factory=list)
@@ -69,6 +134,8 @@ class RosConfig:
     # 可在 profile.yaml 的 ros.env_prefix 显式声明；
     # 未声明时由 env_overrides 的键推导公共前缀。
     env_prefix: str = ""
+    # 串口协议采集（第 12 项）。可选，默认关闭。
+    tap: TapConfig = field(default_factory=TapConfig)
 
     def topic(self, key: str) -> str:
         """取话题名。缺了就报错，不用默认值糊过去。"""
@@ -150,7 +217,8 @@ class Profile:
         return [f"export {name}={value}"
                 for name, value in self.ros.env_overrides.items()]
 
-    def ros_env_prefix(self, master_uri: str = "http://localhost:11311") -> str:
+    def ros_env_prefix(self, master_uri: str = "http://localhost:11311",
+                       tap_dir: str = "") -> str:
         """拼出「source 环境 + export 正确值」的家用前缀。
 
         与原 `ROS_ENV_PREFIX` 语义一致：
@@ -167,6 +235,17 @@ class Profile:
             "export DISABLE_ROS1_EOL_WARNINGS=True",
         ]
         parts.extend(self.env_export_lines())
+        # 车端录音目录单独注入，**不放 env_overrides**。
+        # env_overrides 的语义是「纠正 env-hooks 的产品变量」，
+        # 会被第 4 项环境变量检查当作白名单比对；把录音开关混进去
+        # 会让那一项报「变量被改过」的假告警。
+        tap = getattr(self.ros, "tap", None)
+        if tap is not None and tap.dir_env:
+            if tap.enabled and tap_dir:
+                parts.append(f"export {tap.dir_env}={shlex.quote(tap_dir)}")
+                parts.append(f"export TIANBOT_TAP_MB={tap.max_log_mb}")
+            else:
+                parts.append(f"unset {tap.dir_env}")
         return "; ".join(parts) + "; "
 
     def baseline_section(self, key: str) -> Dict[str, Any]:
@@ -227,9 +306,141 @@ def _resolve_env_prefix(ros_data: Dict[str, Any],
     return common
 
 
+def _build_allowed_branches(raw: Any, where: str) -> Dict[str, str]:
+    """解析 ros.allowed_local_branches：交付镜像自带的车端改动。
+
+    形如 {tianbot_core: feat/serial-tap-recording}。缺省为空，
+    即「本产品不预先认可任何本地分支」—— 默认从严。
+
+    **严格校验类型**：这行配置直接决定第 7 项判 FAIL 还是 WARN。
+    静默把 `None` / `123` / `[a, b]` 转成字符串会让用户以为声明生效了，
+    而实际匹配不上（然后看见一句莫名其妙的「声明的是 `None`，不生效」）。
+    最常见的写法错误就是在 YAML 里写了键忘了写值 —— 必须当场报错。
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            f"{where} 的 allowed_local_branches 应为映射（仓库名: 分支名），"
+            f"实际是 {type(raw).__name__}"
+        )
+    out: Dict[str, str] = {}
+    for repo, branch in raw.items():
+        if not isinstance(repo, str) or not repo.strip():
+            raise ProfileError(
+                f"{where} 的 allowed_local_branches 里有一个键不是非空字符串："
+                f"{repo!r}"
+            )
+        if not isinstance(branch, str):
+            raise ProfileError(
+                f"{where} 的 allowed_local_branches 里 `{repo}` 的值应为分支名"
+                f"字符串，实际是 {type(branch).__name__}（{branch!r}）。\n"
+                f"常见原因：YAML 里写了仓库名但忘了写分支名。"
+            )
+        if not branch.strip():
+            raise ProfileError(
+                f"{where} 的 allowed_local_branches 里 `{repo}` 的分支名为空"
+            )
+        out[repo] = branch.strip()
+    return out
+
+
+def _build_known_divergences(raw: Any, where: str) -> Dict[str, Dict[str, Any]]:
+    """解析 ros.known_divergences：已确认等价的本地/上游分叉。
+
+    严格校验：写错了会导致第 7 项误判 PASS 或误判 WARN，
+    比「静默忽略」危险得多。
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProfileError(
+            f"{where} 的 known_divergences 应为映射（仓库名: 说明），"
+            f"实际是 {type(raw).__name__}"
+        )
+    out: Dict[str, Dict[str, Any]] = {}
+    for repo, info in raw.items():
+        if not isinstance(repo, str) or not repo.strip():
+            raise ProfileError(f"{where} 的 known_divergences 里有非法仓库名：{repo!r}")
+        if not isinstance(info, dict):
+            raise ProfileError(
+                f"{where} 的 known_divergences.{repo} 应为映射，"
+                f"至少含 reason 与 local_commits/remote_commits"
+            )
+        local = info.get("local_commits") or []
+        remote = info.get("remote_commits") or []
+        if not isinstance(local, list) or not isinstance(remote, list):
+            raise ProfileError(
+                f"{where} 的 known_divergences.{repo} 的 "
+                f"local_commits / remote_commits 应为列表"
+            )
+        # 允许写短 sha（7 位）或全 sha；统一成小写、去空白
+        def _norm(xs):
+            return {str(x).strip().lower() for x in xs if str(x).strip()}
+        out[repo] = {
+            "reason": str(info.get("reason") or ""),
+            "verified_at": str(info.get("verified_at") or ""),
+            "local_commits": _norm(local),
+            "remote_commits": _norm(remote),
+            # 比对基准分支（可选）。不写就按本地 upstream / 同名远端分支。
+            # 写它的理由：车上的分支是本地改造分支（feat/xxx），
+            # 而评等价应该跟上游主干（dev）比，不是跟自己的镜像分支比。
+            "compare_with": str(info.get("compare_with") or "").strip(),
+        }
+    return out
+
+
+def _build_tap(raw: Any, where: str) -> TapConfig:
+    """解析 ros.tap 段。缺省整个段等于未启用。
+
+    只做类型校验，不做“猜”：写错了就报错，不静默当成关闭。
+    静默兜底在这里特别危险 —— 用户以为开了采集，第 12 项却因配置
+    写错而判 SKIP，报告上看不出区别。
+    """
+    if raw is None:
+        return TapConfig()
+    if not isinstance(raw, dict):
+        raise ProfileError(f"{where} 的 tap 应为映射")
+
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ProfileError(
+            f"{where} 的 tap.enabled 应为 true/false，实际是 {enabled!r}"
+        )
+
+    max_log_mb = raw.get("max_log_mb", 32)
+    try:
+        max_log_mb = int(max_log_mb)
+    except (TypeError, ValueError):
+        raise ProfileError(
+            f"{where} 的 tap.max_log_mb 应为整数，实际是 {max_log_mb!r}"
+        ) from None
+    if max_log_mb <= 0:
+        raise ProfileError(f"{where} 的 tap.max_log_mb 应大于 0")
+
+    log_dir = str(raw.get("log_dir") or "/tmp/tap")
+    if not log_dir.startswith("/") or "\0" in log_dir:
+        raise ProfileError(
+            f"{where} 的 tap.log_dir 应为绝对路径，实际是 {log_dir!r}"
+        )
+
+    port_env = str(raw.get("port_env") or "")
+    baudrate_env = str(raw.get("baudrate_env") or "")
+    for field_name, value in (("port_env", port_env), ("baudrate_env", baudrate_env)):
+        if value and not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value):
+            raise ProfileError(f"{where} 的 tap.{field_name} 应为环境变量名")
+
+    return TapConfig(
+        enabled=enabled,
+        port_env=port_env,
+        baudrate_env=baudrate_env,
+        log_dir=log_dir,
+        max_log_mb=max_log_mb,
+    )
+
+
 # ---------------------------------------------------------------------------
-# baseline 必需键（声明式校验）
-# ---------------------------------------------------------------------------
+# baseline 必需键（声明式校验）# ---------------------------------------------------------------------------
 # 为什么要有这张表
 # ----------------
 # checks/ 里到处是 `cfg.get("min", 45.0)` 这种写法。默认值本来是"兜底"，
@@ -250,8 +461,10 @@ BASELINE_REQUIREMENTS: Dict[str, List[str]] = {
         "camera.expected_encoding",
     ],
     "hardware": [
+        # 2026-11-13（ADR-0010）：不再比对 CP2102 的序列号，
+        # 改为「平台关键词 + device-tree 序列号」。
+        # vendor_id/model_id 保留：它们只验证「底盘是 CP2102」这个拓扑事实。
         "hardware.vendor_id", "hardware.model_id",
-        "hardware.expected_serial", "hardware.acceptable_serials",
     ],
     "health": [
         "health.temp_warn_c", "health.temp_fail_c",
@@ -310,7 +523,7 @@ BASELINE_REQUIREMENTS: Dict[str, List[str]] = {
     ],
     "voltage": [
         "voltage.full_v", "voltage.normal_v", "voltage.low_v",
-        "voltage.stop_test_below_v", "voltage.sample_timeout_sec",
+        "voltage.sample_timeout_sec",
     ],
 }
 # 其余模块（network / identity / rustdesk / envvars / devices / source / teb）
@@ -511,9 +724,16 @@ def load(profile_id: Optional[str] = None) -> Profile:
         slam_file=str(slam.get("file", "")),
         maps_dir=str(ros_data.get("maps_dir", "")),
         repos=[str(r) for r in (ros_data.get("repos") or [])],
+        allowed_local_branches=_build_allowed_branches(
+            ros_data.get("allowed_local_branches"), ros_where),
+        known_divergences=_build_known_divergences(
+            ros_data.get("known_divergences"), ros_where),
+        accept_unreachable=[str(x) for x in (ros_data.get("accept_unreachable") or [])],
+        accept_dirty=bool(ros_data.get("accept_dirty") or False),
         env_prefix=_resolve_env_prefix(ros_data, overrides),
         env_hook_file=str(ros_data.get("env_hook_file", "")),
         display_frames=[str(f) for f in (ros_data.get("display_frames") or [])],
+        tap=_build_tap(ros_data.get("tap"), ros_where),
     )
 
     # ---- 检测项 ----

@@ -1,4 +1,4 @@
-"""16. teb 导航插件。
+"""9. teb 导航插件。
 
 只验证插件是否注册、地图文件是否存在，不启动导航（那需要 move_base 跑起来且车会动）。
 """
@@ -11,7 +11,7 @@ from ._util import as_list, parse_float
 
 
 def run(ctx) -> CheckResult:
-    result = CheckResult(number=16, title="teb 导航插件", status=Status.PASS)
+    result = CheckResult(number=9, title="teb 导航插件", status=Status.PASS)
     r = ctx.remote
 
     found = r.run(

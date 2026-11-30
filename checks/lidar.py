@@ -1,4 +1,4 @@
-"""9. 激光雷达。
+"""13. 激光雷达。
 
 关键：LakiBeam1 物理视场约 ±120~135°，后方为 inf/nan 属正常。
 不能用「四扇区都有点」判定，否则每台合格车都会被判失败。
@@ -12,7 +12,7 @@ from ._util import run_probe
 
 
 def run(ctx) -> CheckResult:
-    result = CheckResult(number=9, title="激光雷达", status=Status.PASS)
+    result = CheckResult(number=13, title="激光雷达", status=Status.PASS)
     cfg = ctx.baseline.get("radar", {})
     freq = ctx.baseline.get("frequency", {}).get("radar_hz", {})
 

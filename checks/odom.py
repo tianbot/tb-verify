@@ -1,4 +1,4 @@
-"""12. 里程计。"""
+"""19. 里程计。"""
 
 from __future__ import annotations
 
@@ -7,11 +7,12 @@ from core.verdict import CheckResult, Status, judge_all, judge_range
 from ._util import run_probe
 
 # 与 checks/imu.py 保持同一个后缀，runner 按它回填
-PENDING_SUFFIX = "；频率与静止漂移正常，航向精度待落地互校"
+# 同 imu.py：后缀不断言静态指标正常，见 R18-1。
+PENDING_SUFFIX = "；航向精度待落地互校"
 
 
 def run(ctx) -> CheckResult:
-    result = CheckResult(number=12, title="里程计", status=Status.PASS)
+    result = CheckResult(number=19, title="里程计", status=Status.PASS)
     cfg = ctx.baseline.get("odom", {})
     freq = ctx.baseline.get("frequency", {}).get("odom_hz", {})
     window = float(cfg.get("sample_seconds", 5))
@@ -63,12 +64,19 @@ def run(ctx) -> CheckResult:
     else:
         result.summary = f"{hz:.1f} Hz，{window:.0f} 秒静止漂移 {drift:.4f} m"
 
-        # 频率和静止漂移只能说明「有输出、不动时不乱漂」。
-        # 里程计推算的航向准不准，必须落地转一整圈与 IMU 比对。
+    # 频率和静止漂移只能说明「有输出、不动时不乱漂」。
+    # 里程计推算的航向准不准，必须落地转一整圈与 IMU 比对。
+    #
+    # 2026-11-17：这段从 `else` 分支移出来 —— 原来只在 PASS 时执行，
+    # 所以里程计一旦判 WARN（如漂移接近阈值）就漏掉 PENDING，
+    # 落地互校通过后也不会被回填。同 imu.py 的修法。
+    # 只对 PASS / WARN 转 PENDING：FAIL 是真故障、SKIP 是没取到数据。
+    if result.status in (Status.PASS, Status.WARN):
         level = getattr(ctx, "motion_level", "none")
+        result.pending_from = result.status
+        result.status = Status.PENDING
+        result.needs_ground = True
         if level != "none":
-            result.status = Status.PENDING
-            result.needs_ground = True
             result.summary += PENDING_SUFFIX
         else:
             result.summary += "；本次未做运动测试，行驶航向精度未验证"

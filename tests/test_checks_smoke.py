@@ -79,10 +79,7 @@ def _make_ctx(profile, **overrides):
             # 运动相关：默认全部关闭，避免任何真实动作
             self.motion_level = "none"
             self.motion_armed = False
-            self.force_motion = False
-            self.voltage_stop = False
             self.voltage_v = None
-            self.voltage_known = False
             self.spin_verified = False
             self.ground_attempted = False
             self.cancel_requested = False

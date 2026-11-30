@@ -4,8 +4,13 @@
 
 三条硬性保证：
 1. 无论怎么退出（正常 / 异常 / Ctrl-C），一定要停掉本程序启动的 roslaunch。
-2. 电压低于阈值时，不再执行任何会让车动起来的检测。
+2. 任何会让车动起来的检测，都必须经过用户显式授权（motion_armed），
+   否则一项都不发。
 3. 并发运行会互相 pkill，必须用锁文件拦住。
+
+关于电压：第 16 项电压是**独立检测项**，不再作为运动测试的前置条件。
+它的实测值仍会写进报告（report.voltage_v），低电压仍判 FAIL、仍是阻断交付项，
+但不会阻止第 20 项执行（2026-11-26 用户决定）。
 """
 
 from __future__ import annotations
@@ -23,7 +28,8 @@ from . import __version__ as _pkg_version
 from . import profile as product_profile
 from . import remote as ros_remote
 from .paths import lock_file_path, make_record_dir, resource_path
-from .ssh import Remote, SSHError
+from .ssh import Remote, SSHError, shquote
+from .tap import TapSession
 from .verdict import CheckResult, Report, Status
 
 
@@ -131,20 +137,23 @@ class Context:
     answers: Dict[str, str] = field(default_factory=dict)
     # bringup 是否由本程序启动；False 表示用户已经自己起好了
     owns_bringup: bool = True
-    # 电压低于阈值时置位，后续运动类检测必须检查它
-    voltage_stop: bool = False
+    # 电压实测值。仅供报告展示与运动项注明背景（"本次电压 X V"），
+    # **不再作为运动测试的开关**（2026-11-26 用户决定：电压是独立检测项）。
     voltage_v: Optional[float] = None
     # 运动测试等级：none / bench（仅架空）/ full（架空+落地）
     motion_level: str = "none"
     # 用户是否已允许车辆微动（未确认则一项都不发）
     motion_armed: bool = False
-    # 用户是否显式选择忽略电压未知/过低继续运动（会写进报告）
-    force_motion: bool = False
-    # 电压是否确实取到了（未知不能当成安全）
-    voltage_known: bool = False
+    # sudo 密码。目前只有第 3 项（RustDesk 自动修复）用到：
+    # 显示服务器没起来时，需要 `systemctl start lightdm`。
+    # 注意它与 SSH 密码可能不同（车上 SSH 是 sunrise，sudo 是 ros）。
+    sudo_password: str = "ros"
     # 落地段转向互校是否真的做成功（左右两圈都过）。
     # 由 checks/motion.py 写入，供 IMU / 里程计两项回填状态用。
     spin_verified: bool = False
+    spin_safety_failure: bool = False
+    spin_abort_path: str = ""
+    tap_session: Optional[TapSession] = None
     # 落地段是否执行过（用于区分「没做」和「做了但没通过」）
     ground_attempted: bool = False
     # 架空段结束后调用，返回值决定是否继续落地段。None 表示不询问。
@@ -200,6 +209,7 @@ class Runner:
     def __init__(self, host: str, user: str, password: str,
                  answers: Optional[Dict[str, str]] = None,
                  mode: str = "auto", motion: str = "none",
+                 sudo_password: str = "ros",
                  profile_id: Optional[str] = None,
                  tool_name: str = "tb-verify",
                  pause_for_ground=None,
@@ -215,6 +225,8 @@ class Runner:
         self.host = host
         self.user = user
         self._password = password
+        # sudo 密码与 SSH 密码可能不同，单独存（第 3 项自动修复要用）
+        self.sudo_password = sudo_password
         self.answers = answers or {}
         self.mode = mode
         self.motion = motion
@@ -289,6 +301,9 @@ class Runner:
         except product_profile.ProfileError as exc:
             # 配置读不到时也要给出可读错误并生成报告，
             # 不能只抛一个 KeyError 就没了（审查发现）
+            # 这里 profile 还没加载成功，查不到 spec —— 只能用字面量 1。
+            # 它是「入口错误」不是真实检测项，profile 挂了就无从谈编号。
+            # 测试 TestNoHardcodedNumbers 对 title="加载产品配置" 豁免。
             self.report.add(CheckResult(
                 number=1, title="加载产品配置", status=Status.FAIL,
                 summary=f"产品配置有问题：{exc}", fatal=True,
@@ -310,8 +325,11 @@ class Runner:
             self._remote = Remote(self.host, self.user, self._password)
             self._remote.connect()
         except SSHError as exc:
+            net_spec = self._spec_of("network")
             result = CheckResult(
-                number=1, title="网络连通性", status=Status.FAIL,
+                number=net_spec.number if net_spec else 1,
+                title=net_spec.title if net_spec else "网络连通性",
+                status=Status.FAIL,
                 summary=str(exc), fatal=True,
             )
             self.report.add(result)
@@ -330,7 +348,7 @@ class Runner:
                       answers=self.answers, owns_bringup=(self.mode == "auto"),
                       motion_level=self.motion,
                       motion_armed=bool(self.answers.get("motion_armed")),
-                      force_motion=bool(self.answers.get("force_motion")),
+                      sudo_password=self.sudo_password,
                       pause_for_ground=self.pause_for_ground,
                       on_output=self.on_output,
                       on_check_start=self.on_check_start,
@@ -345,7 +363,8 @@ class Runner:
             # 无条件清掉上次运行残留的电压文件（不只 auto）。
             # 否则本次可能读到旧值，导致低电压车被当成合格并放行运动测试
             # （Round 3 审查发现）。
-            ctx.remote.run(f"rm -f {ros_remote.VOLTAGE_TAP_PATH}", record=False)
+            ctx.remote.run(f"rm -f {shquote(ros_remote.VOLTAGE_TAP_PATH)}",
+                           record=False)
 
             self._run_static_phase(ctx)
             if self._should_abort():
@@ -389,10 +408,22 @@ class Runner:
             # 等于写了个永不执行的清理（Round 4 审查发现）。
             try:
                 self._remote.run(
-                    f"rm -f {ros_remote.VOLTAGE_TAP_PATH}", record=False
+                    f"rm -f {shquote(ros_remote.VOLTAGE_TAP_PATH)}", record=False
                 )
             except Exception:
                 pass
+
+            if ctx.tap_session:
+                try:
+                    if not ctx.tap_session.cleanup(ctx.remote):
+                        ctx.say("⚠ 本轮串口采集目录未能清理")
+                except Exception as exc:
+                    ctx.say(f"⚠ 本轮串口采集目录未能清理：{exc}")
+            if ctx.spin_abort_path:
+                try:
+                    ctx.remote.run(f"rm -f -- {shquote(ctx.spin_abort_path)}", record=False)
+                except Exception:
+                    pass
 
             # 使用痕迹清理。必须插在这里：
             #   - roslaunch 已停——否则清掉的日志马上又被写回来
@@ -401,8 +432,21 @@ class Runner:
 
             self._remote.close()
 
+    def _spec_of(self, module: str):
+        """按 module 名查检测项定义（number/title）。
+
+        为什么不用字面量编号：2026-11-13 重编号（ADR-0009）时，
+        代码里散落的 `number=19` / `number == 19` 没跟着改，
+        导致「使用痕迹」的清理结果写进了**里程计**、
+        bringup 失败记录被标成「第 8 项 IMU」而 8 是雷达以太网。
+        编号只能有一个来源：profile.yaml。
+        """
+        if self.profile is None:
+            return None
+        return next((s for s in self.profile.checks if s.module == module), None)
+
     def _cleanup_traces(self, ctx: Context) -> None:
-        """测试结束后按配置清理车上使用痕迹，并把结果写回第 19 项。
+        """测试结束后按配置清理车上使用痕迹，并把结果写回「使用痕迹」项。
 
         默认 **不清理**（`traces.auto_cleanup: false`）。
         原因：清理会删 `$HOME` 下的持久文件，属于「修改车辆状态」，
@@ -412,7 +456,11 @@ class Runner:
         即使开启 auto_cleanup，也会保留 .bash_history
         （`keep_bash_history: true`）—— 命令历史是排查证据，不是痕迹。
         """
-        result = next((r for r in self.report.results if r.number == 19), None)
+        spec = self._spec_of("traces")
+        result = None
+        if spec is not None:
+            result = next((r for r in self.report.results
+                           if r.number == spec.number), None)
         traces_cfg = ctx.baseline.get("traces", {})
 
         if not traces_cfg.get("auto_cleanup", False):
@@ -442,8 +490,9 @@ class Runner:
             self._write_cleanup_log({"error": data["error"]})
             return
 
-        if result is None:
-            result = CheckResult(number=19, title="使用痕迹", status=Status.PASS)
+        if result is None and spec is not None:
+            result = CheckResult(number=spec.number, title=spec.title,
+                                 status=Status.PASS)
             self.report.add(result)
 
         logs_before = data.get("logs_before_mb")
@@ -548,11 +597,14 @@ class Runner:
             try:
                 # 先通知探针自己停：转圈探针 20 Hz 发指令，
                 # 直接发零速会被它覆盖，车停不下来。
-                quick.run("touch /tmp/tt_spin_abort", timeout=8, record=False)
+                abort_path = self._ctx.spin_abort_path
+                abort_ok = not abort_path or quick.run(
+                    f"touch -- {shquote(abort_path)}", timeout=8, record=False).ok
                 cmd_topic = (self.profile.ros.topic("cmd")
                              if self.profile else "/tianracer/ackermann_cmd")
+                sent = False
                 for _ in range(2):
-                    quick.run(
+                    command = quick.run(
                         ros_remote.ros(
                             f"timeout 3 rostopic pub -1 {cmd_topic} "
                             "ackermann_msgs/AckermannDrive "
@@ -561,7 +613,8 @@ class Runner:
                         ),
                         timeout=12, record=False,
                     )
-                stop_ok = True
+                    sent = sent or command.ok
+                stop_ok = abort_ok and sent
             finally:
                 quick.close()
         except Exception:
@@ -588,26 +641,125 @@ class Runner:
 
         if self.mode == "auto":
             ctx.say("\n【阶段 2/3】启动整车 bringup")
+
+            # 启动前先确认系统时钟已同步。
+            # RDK X5 无 RTC 电池，开机从 2000-01-01 开始；若 roslaunch
+            # 在 2000 年的时间下起了 rosmaster，而 NTP 随后把时间跳 26 年，
+            # rosmaster 会失联、roslaunch 报 could not contact master。
+            # 实测现象：「有线模式失败、无线模式成功」，看起来像网络问题。
+            # 详见 core/remote.py:ensure_clock_ready 的 docstring。
+            def _clock_wait(info):
+                # R21-3：等待期间给反馈，否则界面空屏像卡死
+                # R23-1：has_net 是三态，读不到时说「网络未知」，不猜。
+                net = info.get("has_net")
+                net_text = ("，车有网络" if net is True else
+                            "，车无网络" if net is False else "，网络未知")
+                ctx.say(f"      仍在等系统时钟（epoch={info['epoch']}，"
+                        f"已等 {info['waited_sec']}s{net_text}）…")
+
+            clock = ros_remote.ensure_clock_ready(
+                ctx.remote, timeout=60, on_wait=_clock_wait)
+            if clock["ok"]:
+                if clock["waited_sec"] and clock["waited_sec"] >= 1.5:
+                    ctx.say(f"   系统时钟已同步（等了 {clock['waited_sec']}s）")
+            else:
+                reason = clock.get("reason") or "等待超时"
+                ctx.say(f"   ⚠ 系统时钟未同步（epoch={clock['epoch']}，"
+                        f"等了 {clock['waited_sec']}s）：{reason}")
+                ctx.say("      roslaunch 可能因时间跳变失败；"
+                        "该状态会写进报告")
+
+            # 确认 11311 已释放，否则新 roslaunch 起 rosmaster 会撞端口。
+            # 见 core/remote.py:wait_for_port_free 的 docstring（2026-11-17 实测）。
+            port_free = ros_remote.wait_for_port_free(ctx.remote, timeout=15)
+            if port_free is None:
+                # R21-2：读不到 ≠ 空闲。只警告，不下「被占用」的结论 ——
+                # 那会误导用户去 pkill 无关进程。
+                ctx.say("   ⚠ 无法确认 11311 端口状态（ss 不可用或读取失败）")
+            elif port_free is False:
+                ctx.say("   ⚠ 11311 仍被占用，roslaunch 可能起不来")
+
             # 只用 profile 里声明的包名/launch 名。
             # 之前这里残留了一次机械替换的错误调用（多传了 ctx.remote
             # 和写死的包名），异常被 start_launch 的 except 吞掉，
             # 表现为「roslaunch 完全没执行、日志文件不生成」。
-            ros_remote.start_launch(ctx.remote, profile)
+            tap = getattr(profile.ros, "tap", None)
+            if tap and tap.enabled:
+                try:
+                    ctx.tap_session = TapSession.create(ctx.remote, tap.log_dir)
+                except SSHError as exc:
+                    ctx.say(f"⚠ 无法启动本轮串口采集：{exc}")
+            if ctx.tap_session:
+                ros_remote.start_launch(ctx.remote, profile,
+                                        tap_dir=ctx.tap_session.directory)
+            else:
+                ros_remote.start_launch(ctx.remote, profile)
             # 先等 rosmaster 真的监听 11311，再抢订阅电压。
             # 直接 tap 会立即报 Unable to communicate 并退出，tap 白做（Round 3）。
+            # hint 提到外层：bringup 失败时它要写进 result.detail
+            hint = ""
             if ros_remote.wait_for_master(ctx.remote, profile, timeout=40):
                 ros_remote.start_voltage_tap(ctx.remote, profile)
             else:
+                hint = ros_remote.roslaunch_failure_hint(ctx.remote, profile)
                 ctx.say("    ⚠ rosmaster 未在预期时间内就绪，跳过电压抢订阅")
+                if hint:
+                    ctx.say(f"      可能原因：{hint}")
             status = ros_remote.wait_for_nodes(ctx.remote, profile, timeout=60)
             if not status["ready"]:
                 missing = "、".join(status["missing"])  # type: ignore[arg-type]
+                imu_spec = self._spec_of("imu")
                 result = CheckResult(
-                    number=8, title="IMU", status=Status.FAIL, fatal=True,
+                    number=imu_spec.number if imu_spec else 0,
+                    title=imu_spec.title if imu_spec else "IMU",
+                    status=Status.FAIL, fatal=True,
                     summary=f"bringup 未能就绪，缺少节点：{missing}",
                 )
                 result.add("已出现的节点", len(status["nodes"]))  # type: ignore[arg-type]
                 result.add("等待时长", status["waited_sec"], "s")
+
+                # 把根因写进 detail —— 只进 ctx.say 的话，报告里只有
+                # 「缺少节点」，而这是一条 fatal 结论、中止整份检测。
+                # 用户事后打开 report.html 才是唯一能看到原因的地方
+                # （2026-11-17 审查 R21-1）。
+                detail = []
+                if hint:
+                    detail.append(f"可能原因：{hint}")
+                    detail.append("")
+                if not clock["ok"]:
+                    # synchronized 三态：读不到时写「未知」，不写成「否」
+                    sync = clock["synchronized"]
+                    sync_text = ("是" if sync is True else
+                                 "否" if sync is False else "未知")
+                    detail.append(
+                        f"系统时钟未同步：epoch={clock['epoch']}，"
+                        f"NTPSynchronized={sync_text}，"
+                        f"已等 {clock['waited_sec']}s。"
+                    )
+                    # R23-2：reason 也要进报告。短路时「已等 0.0s」对读者
+                    # 无意义，真正要说明的是「不可能等到，直接放弃」；
+                    # ctx.say 那句「该状态会写进报告」才算成立。
+                    reason = clock.get("reason") or ""
+                    if reason:
+                        detail.append(f"原因：{reason}")
+                    detail.append(
+                        "RDK X5 无 RTC 电池，断电后时间从 2000-01-01 开始；"
+                        "若 roslaunch 启动过程中 NTP 跳变，rosmaster 会失联。"
+                    )
+                    detail.append("")
+                if port_free is False:
+                    # R22-2：端口被占是 bringup 失败的真实前置原因之一。
+                    # 只进 ctx.say 的话，报告里看不到；若此时日志为空，
+                    # hint 会指向「launch 文件没加载」，方向就偏了。
+                    detail.append("11311 在启动前仍被占用（等待 15s 未释放）。")
+                    detail.append("")
+                detail.append("排查顺序：")
+                detail.append("  tail -40 /tmp/tt_launch.log")
+                detail.append(
+                    "  ls -t ~/.ros/log/*/roslaunch-*.log | head -1 | xargs tail -30")
+                detail.append("  systemctl --failed")
+                result.detail = "\n".join(detail)
+
                 self.report.add(result)
                 self.report.aborted_reason = "bringup 启动失败"
                 ctx.say(f"❌ bringup 未就绪，缺少：{missing}")
@@ -629,8 +781,11 @@ class Runner:
             # attach 模式下若 master 根本没起，每项都会等到超时（电压一项就要 90 秒），
             # 用户会以为程序卡死。这里快速失败并给出可操作的提示。
             if not ros_remote.is_master_running(ctx.remote, profile):
+                imu_spec2 = self._spec_of("imu")
                 result = CheckResult(
-                    number=8, title="IMU", status=Status.FAIL, fatal=True,
+                    number=imu_spec2.number if imu_spec2 else 0,
+                    title=imu_spec2.title if imu_spec2 else "IMU",
+                    status=Status.FAIL, fatal=True,
                     summary="ROS master 未运行，无法进行传感器检测",
                 )
                 result.detail = (
@@ -672,26 +827,50 @@ class Runner:
         if not dependents:
             return
 
-        verified = bool(getattr(ctx, "spin_verified", False))
+        verified = (bool(getattr(ctx, "spin_verified", False))
+                    and not getattr(ctx, "spin_safety_failure", False))
         for item in dependents:
             if verified:
-                item.status = Status.PASS
+                # 回填成**转 PENDING 之前的状态**，不是一律 PASS。
+                # verified 只代表「航向已验证」，不代表「静态指标无告警」。
+                # 一律回填 PASS 会把 IMU z 轴偏高等 WARN 抹成绿色，
+                # 整份报告从「有告警」变成「具备交付条件」（2026-11-17 R18-2）。
+                restored = item.pending_from or Status.PASS
+                item.status = restored
                 item.summary = item.summary.replace(
                     "航向精度待落地互校", "航向精度已由落地转向互校确认")
+                note = "转为 PASS" if restored is Status.PASS else \
+                       f"转为 {restored.value.upper()}（静态指标仍有告警）"
                 ctx.say(f"       ↑ [{item.number:02d}] {item.title} "
-                        f"落地互校通过，转为 PASS")
+                        f"落地互校通过，{note}")
             else:
-                # 保持 PENDING：只测了一半，不能算通过
+                # 必须**显式**设 PENDING，不能只改摘要。
+                # 2026-11-13 实测发现：motion="none" 时 imu/odom 走的是
+                # 普通 PASS 路径（频率、静态指标都正常），status 是 PASS；
+                # 如果这里只替换摘要，报告会显示「✅ PASS」+「航向精度未验证」，
+                # 等于把「测了一半」当成了「测完了」——违反 ADR-0002。
+                item.status = Status.PENDING
                 item.summary = item.summary.replace(
                     "航向精度待落地互校",
                     "航向精度未验证（落地互校未执行或未通过）")
                 ctx.say(f"       ⏳ [{item.number:02d}] {item.title} "
                         f"保持待验证（落地互校未通过）")
 
+            # 必须再通知一次 GUI。
+            # 架空段结束时这两项已经是 PENDING，卡片已按 PENDING 渲染；
+            # 这里改了 status 却不发信号，界面就停在「待验证」上，
+            # 而报告里已经显示 PASS —— 两边对不上（2026-11-10 用户反馈）。
+            notify = getattr(ctx, "on_check_done", None)
+            if notify is not None:
+                try:
+                    notify(item)
+                except Exception:
+                    pass    # 界面回调出错不能影响测试结论
+
     # -- 单项执行 ---------------------------------------------------------
 
     def _execute(self, ctx: Context, entry) -> None:
-        number, title, module_name, func_name, fatal, _phase = entry
+        number, title, module_name, func_name, fatal, phase = entry
 
         # 用户已请求停止：当前项直接跳过，不再启动。
         # 只在阶段边界检查的话，最长要等一项跑完（电压 90 秒），
@@ -699,7 +878,7 @@ class Runner:
         if getattr(ctx, "cancel_requested", False):
             self.report.add(CheckResult(
                 number=number, title=title, status=Status.SKIP, fatal=fatal,
-                summary="用户手动停止，未执行",
+                summary="用户手动停止，未执行", phase=phase,
             ))
             return
 
@@ -709,6 +888,7 @@ class Runner:
             self.report.add(CheckResult(
                 number=number, title=title, status=Status.SKIP, fatal=fatal,
                 summary="用户未允许车辆微动，底盘响应未验证",
+                phase=phase,
                 detail=(
                     "串口有数据、里程计有输出，并不代表电机能转。\n"
                     "2026-10-30 实例：通信全绿，但电调未开，车完全不动。\n"
@@ -741,6 +921,10 @@ class Runner:
         result.number = number
         result.title = title
         result.fatal = fatal
+        # phase 来自 profile 的 checks.items，之前解包成 _phase 后丢掉了，
+        # 于是报告里所有项的「环节」都是默认的 static。失败项要指明
+        # 是哪一环节出问题，这里必须真的填上（2026-11-17 用户要求）。
+        result.phase = phase
         result.duration_sec = round(time.time() - started, 2)
         self.report.add(result)
         ctx.say(f"       {result.status.marker} {result.status.value.upper()}"
@@ -752,23 +936,17 @@ class Runner:
             except Exception:
                 pass
 
-        # 电压联动：任何一项测出低电压，都记为全局状态
+        # 电压记录：把实测值存下来，供报告与运动项引用。
+        #
+        # **不再置电压开关**（2026-11-26 用户决定）：第 16 项电压是独立检测项，
+        # 低电压自己判 FAIL、自己进阻断交付项，不再连带跳过第 20 项运动控制。
+        # 之前这里会设 ctx.voltage_stop / ctx.voltage_known，并由 motion.py
+        # 据此把整个运动项判 SKIP；那条联动已移除。
         if module_name == "voltage":
             volts = _extract_voltage(result)
             if volts is not None:
                 ctx.voltage_v = volts
-                ctx.voltage_known = True
                 self.report.voltage_v = volts
-                stop_below = ctx.baseline.get("voltage", {}).get(
-                    "stop_test_below_v", 11.0)
-                if volts < stop_below:
-                    ctx.voltage_stop = True
-                    ctx.say(f"       ⚠ 电压 {volts:.2f} V 低于 {stop_below} V，"
-                            f"后续运动测试将被跳过")
-            else:
-                # 电压未知 → 按安全规则禁止运动（未知不能当成安全）
-                ctx.voltage_known = False
-                ctx.say("       ⚠ 未取得电压，后续运动测试将默认跳过")
 
     # -- 收尾 -------------------------------------------------------------
 

@@ -35,7 +35,7 @@ voltage:
   full_v: 12.4
   normal_v: 11.0
   low_v: 11.0
-  stop_test_below_v: 11.0
+  # 电压是独立检测项，不阻止运动测试（2026-11-26）。
   sample_timeout_sec: 90
 
 health:

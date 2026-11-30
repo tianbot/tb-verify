@@ -50,17 +50,54 @@ class TestNoSelfDowngrade:
             assert "Status.NOTICE" not in text, f"{path.name} 仍在用 NOTICE"
 
     def test_rustdesk_missing_server_is_warn(self):
-        # 远程黑屏是功能不可用，必须报 WARN，不能自行放行
+        """远程黑屏是功能不可用，必须报 WARN，不能自行放行。"""
         src = (ROOT / "checks/rustdesk.py").read_text(encoding="utf-8")
-        block = src[src.index("elif not has_server:"):]
-        block = block[:block.index("elif not has_desktop:")]
+        marker = 'if not procs["server"]:'
+        assert marker in src, src[:200]
+        block = src[src.index(marker):src.index(marker) + 400]
         assert "Status.WARN" in block
 
-    def test_hardware_acceptable_serial_is_warn(self):
-        src = (ROOT / "checks/hardware.py").read_text(encoding="utf-8")
-        block = src[src.index("elif serial in acceptable:"):]
-        block = block[:block.index("else:")]
+    def test_rustdesk_no_x_is_warn_not_fail(self):
+        """X 未启动也是 WARN —— 有诱骗器可补救，不是硬件坏了。"""
+        src = (ROOT / "checks/rustdesk.py").read_text(encoding="utf-8")
+        marker = "if not has_desktop:"
+        assert marker in src
+        block = src[src.index(marker):src.index(marker) + 400]
         assert "Status.WARN" in block
+
+    def test_rustdesk_auto_repair_does_not_pop_dialog(self):
+        """自动修复必须静默 —— 用户要求「不弹窗，傻瓜式」。"""
+        src = (ROOT / "checks/rustdesk.py").read_text(encoding="utf-8")
+        assert "QMessageBox" not in src
+        assert "systemctl start lightdm" in src
+
+    def test_hardware_platform_mismatch_is_fail(self):
+        """平台不对要判 FAIL 中止，不能降级成 WARN（ADR-0010）。"""
+        src = (ROOT / "checks/hardware.py").read_text(encoding="utf-8")
+        # 平台不符的分支必须判 FAIL
+        assert "不是 RDK X5 平台" in src
+        block = src[src.index("不是 RDK X5 平台"):]
+        assert "Status.FAIL" in block[:400]
+
+    def test_hardware_missing_serial_is_fail(self):
+        """平台对但读不到序列号，同样判 FAIL 中止。"""
+        src = (ROOT / "checks/hardware.py").read_text(encoding="utf-8")
+        # 找到 `if not serial:` 这个分支，确认它判 FAIL
+        marker = "if not serial:"
+        assert marker in src
+        block = src[src.index(marker):src.index(marker) + 300]
+        assert "Status.FAIL" in block, block
+
+    def test_hardware_no_longer_compares_cp2102_serial(self):
+        """不再读 CP2102 的 ID_SERIAL_SHORT —— 同批全是 0001，没有区分度。
+
+        只看**代码**，docstring 里提到旧实现是允许的（那是解释为什么改）。
+        """
+        src = (ROOT / "checks/hardware.py").read_text(encoding="utf-8")
+        # 允许 note/docstring 里提到它（那是解释为什么改），
+        # 但不能再从解析结果里取值。
+        assert 'parsed.get("ID_SERIAL_SHORT")' not in src, "仍在取 CP2102 序列号"
+        assert "serial-number" in src, "没有改读 device-tree"
 
     def test_warn_still_reported_in_verdict(self):
         report = Report(host="x", user="u", started_at="t")
@@ -179,3 +216,73 @@ class TestVoltageSingleThreshold:
         # 若把 normal_v 调到 11.7，「偏低提醒」档恢复
         assert judge_voltage(11.3, 11.7, 11.0) is Status.WARN
         assert judge_voltage(11.7, 11.7, 11.0) is Status.PASS
+
+
+class TestCleanupUpdatesCheck11:
+    """点了「清理使用记录」之后，第 11 项必须跟着刷新。
+
+    2026-11-17 用户实测反馈：点了按钮、痕迹也清了，卡片仍是「建议清理」。
+    三个原因叠加：
+      1. CleanupWorker 只调 traces.cleanup，不重跑 traces.run
+         → 没有新结果可以给界面
+      2. _on_cleanup_done 只弹消息框，不更新卡片/报告
+      3. cleanup_traces 硬编码 keep_history=True，与 baseline 的
+         traces.keep_bash_history 脱节 —— 而第 11 项告警的正是
+         bash_history 行数，保留历史就永远清不掉那条 WARN
+    """
+
+    def _src(self):
+        from pathlib import Path
+        return (Path(__file__).resolve().parent.parent
+                / "ui" / "main_window.py").read_text(encoding="utf-8")
+
+    def test_cleanup_worker_reruns_check(self):
+        """清理后必须重跑 traces.run，否则界面拿不到新结果。"""
+        src = self._src()
+        block = src[src.index("class CleanupWorker"):]
+        block = block[:block.index("class MainWindow")]
+        # 重跑时必须带 after_cleanup=True（R18-6：刚清完不该再提示去点按钮）
+        assert "traces.run(ctx" in block, "CleanupWorker 没有重跑第 11 项"
+        assert "after_cleanup=True" in block, "重跑时没带 after_cleanup"
+
+    def test_cleanup_history_archived_to_raw_log(self):
+        """清理+复检的命令必须进 raw.log，否则报告数值无出处（R18-3）。"""
+        src = self._src()
+        block = src[src.index("class CleanupWorker"):]
+        block = block[:block.index("class MainWindow")]
+        assert 'data["history"]' in block, "没把 remote.history 带回来"
+
+        done = src[src.index("def _on_cleanup_done"):]
+        assert "清理与复检" in done, "没往 raw.log 追加清理记录"
+
+    def test_cleanup_done_refreshes_card_and_report(self):
+        src = self._src()
+        block = src[src.index("def _on_cleanup_done"):]
+        # 到下一个方法定义为止
+        rest = block[10:]
+        nxt = rest.find("\n    def ")
+        if nxt > 0:
+            block = block[:nxt + 10]
+        assert "card.set_result" in block, "没更新卡片"
+        assert "self.report.results[i] = check" in block, "没更新报告对象"
+        assert "render(self.report" in block, "没重渲染磁盘报告"
+
+    def test_keep_history_comes_from_baseline(self):
+        """keep_bash_history 必须读产品配置，不能硬编码。"""
+        src = self._src()
+        block = src[src.index("def cleanup_traces"):]
+        block = block[:block.index("def _on_cleanup_done")]
+        assert 'get("keep_bash_history"' in block, "keep_bash_history 没读配置"
+
+    def test_cleanup_dialog_offers_choice(self):
+        """必须让用户明确选「保留」还是「一并清空」。"""
+        src = self._src()
+        block = src[src.index("def cleanup_traces"):]
+        block = block[:block.index("def _on_cleanup_done")]
+        assert "只清日志" in block
+        assert "一并清空历史" in block
+
+    def test_no_stale_config_path_in_dialog(self):
+        """对话框曾写 config/baseline.yaml —— 那个目录早已不存在。"""
+        src = self._src()
+        assert "config/baseline.yaml" not in src

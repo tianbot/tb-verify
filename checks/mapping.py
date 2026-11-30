@@ -1,4 +1,4 @@
-"""15. 激光建图链路。
+"""17. 激光建图链路。
 
 只验证 gmapping 能否起来并产出地图元数据，不验证地图质量
 （那需要车移动绕场，属人工项）。
@@ -18,7 +18,7 @@ from ._util import parse_float
 
 
 def run(ctx) -> CheckResult:
-    result = CheckResult(number=15, title="激光建图链路", status=Status.PASS)
+    result = CheckResult(number=17, title="激光建图链路", status=Status.PASS)
     cfg = ctx.baseline.get("mapping", {})
     r = ctx.remote
 

@@ -50,7 +50,35 @@ import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from .ssh import Remote, _shquote
+from .ssh import Remote, shquote
+
+# Windows 自带命令（netsh / ping）的输出编码随环境变化，不能用 utf-8 硬解
+# -------------------------------------------------------------------------
+# 2026-11-07 实车测试发现：同一个 `netsh wlan show interfaces`，
+#   · 在 UTF-8 代码页的终端里跑 → 输出**英文**（`State : connected`）
+#   · 在无控制台的 windowed 环境（打包后的 exe）里跑 → 输出**中文 GBK**
+#     （`系统上有 1 个接口` / `状态 : 已连接`）
+# 代码原先硬用 encoding="utf-8"，GBK 字节被解成乱码，
+# `已连接` 匹配不上 → `connected=False` → 有线模式报「读不到电脑当前连接的 WiFi」。
+# 先按 utf-8 试，失败按 gbk 再试；两者覆盖英文与中文 Windows。
+_NATIVE_ENCODINGS = ("utf-8", "gbk", "cp936")
+
+# GUI 程序（打包后的 --windowed exe）每起一个控制台子进程，Windows 都会给
+# 它配一个可见的控制台窗口 —— ping 一次闪一个黑窗。WiFi 探测与拔线确认会
+# 反复调 ping/netsh，黑窗频闪观感很差，所以统一带 CREATE_NO_WINDOW。
+# 非 Windows 上该常量为 0，而 POSIX 的 creationflags 必须为 0，传 0 合法。
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _decode_native(raw: bytes) -> str:
+    """把 Windows 自带命令的 stdout 解码成文本。"""
+    for encoding in _NATIVE_ENCODINGS:
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    # 都不行时退回替换模式，至少不抛异常（后面的解析会自然判为未连接）
+    return raw.decode("utf-8", errors="replace")
 
 # 有线直连时车机的固定地址。这是硬件事实，不随产品变化，
 # 因此可以写在代码里（与「产品话题」不同）。
@@ -147,16 +175,18 @@ def host_wifi() -> HostWifi:
 
     Windows 用 netsh；其它平台返回未连接（本工具主要跑 Windows）。
     失败不抛异常 —— 拿不到就当没有，由调用方决定怎么提示。
+
+    输出编码不固定（见 `_decode_native` 上的注释），所以读 bytes 自己解。
     """
     try:
-        out = subprocess.run(
+        result = subprocess.run(
             ["netsh", "wlan", "show", "interfaces"],
-            capture_output=True, text=True, timeout=10,
-            encoding="utf-8", errors="replace",
-        ).stdout
+            capture_output=True, timeout=10, creationflags=_NO_WINDOW,
+        )
     except (OSError, subprocess.SubprocessError):
         return HostWifi()
 
+    out = _decode_native(result.stdout or b"")
     ssid, _state, connected = parse_netsh_output(out)
     return HostWifi(connected=connected, ssid=ssid)
 
@@ -166,13 +196,13 @@ def _ping(host: str, count: int = 2, timeout_ms: int = 1200) -> bool:
     try:
         result = subprocess.run(
             ["ping", "-n", str(count), "-w", str(timeout_ms), host],
-            capture_output=True, text=True, timeout=count * 2 + 5,
-            encoding="utf-8", errors="replace",
+            capture_output=True, timeout=count * 2 + 5,
+            creationflags=_NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    out = (result.stdout or "") + (result.stderr or "")
-    # 英文 "TTL=" / 中文 "TTL=" 都存在；用 TTL 判成功最稳
+    # 只用 ASCII 子串「TTL=」判定，但输出编码仍不固定，统一走 _decode_native
+    out = _decode_native((result.stdout or b"") + (result.stderr or b""))
     return "TTL=" in out.upper()
 
 
@@ -322,7 +352,7 @@ def join_wireless(remote: Remote, ssid: str, password: str,
     # nmcli，因此在车上的 `ps aux` 里能看到明文，直到 nmcli 退出；
     # NetworkManager 也会把它明文存进 system-connections/<SSID>。
     # 这不是新增漏洞，但**不要在共用车上使用重要的 WiFi 密码**。
-    q_ssid = _shquote(ssid)
+    q_ssid = shquote(ssid)
 
     # 已有同名连接就直接 up 它，避免重复创建
     existing = remote.run(
@@ -335,7 +365,7 @@ def join_wireless(remote: Remote, ssid: str, password: str,
     else:
         if not password:
             return False, "该 WiFi 需要密码，但未提供"
-        cmd = f"nmcli device wifi connect {q_ssid} password {_shquote(password)}"
+        cmd = f"nmcli device wifi connect {q_ssid} password {shquote(password)}"
 
     result = remote.run(f"timeout {timeout} {cmd} 2>&1", timeout=timeout + 15)
     text = (result.stdout or "").strip()
@@ -380,23 +410,27 @@ def wired_link_present(remote: Remote) -> bool:
 # 拔线检测
 # ---------------------------------------------------------------------------
 
-def wait_for_unplug(poll_seconds: float = 1.5,
-                    timeout: int = 120) -> bool:
-    """等用户拔掉 USB 线。
+def verify_unplugged(grace_seconds: float = 6.0,
+                     interval: float = 1.0) -> bool:
+    """用户点了「我已拔线」之后，做一次短确认。
+
+    这不是无人值守的轮询：用户已经在界面上确认拔了线，这里只等 USB 网卡
+    从系统消失（几百毫秒到几秒），一旦 192.168.128.10 不可达立刻返回。
+    窗口给到几秒是因为网卡移除有延迟，第一跳往往还能 ping 通。
 
     判据：本机 192.168.128.10 不再可达。
     注意这**不能区分「拔线」和「车断电」** —— 两者都表现为不可达。
-    所以超时后不报错，由调用方提示用户自己确认。
+    所以 False 不当作错误，由调用方问用户要不要继续。
 
-    返回 True 表示已不可达（可以继续），False 表示超时仍连着。
+    返回 True 表示已断开，False 表示窗口内仍然可达。
     """
-    time.sleep(1.0)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.time() + grace_seconds
+    while True:
         if not _ping(WIRED_CAR_IP, count=1, timeout_ms=800):
             return True
-        time.sleep(poll_seconds)
-    return False
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
 
 
 def build_wired_target(profile_id: Optional[str] = None):
