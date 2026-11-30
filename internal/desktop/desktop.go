@@ -37,11 +37,11 @@ func Run(theme, page string, width, height int, autoClose time.Duration) error {
 	if page == "checks" {
 		state.session = "running"
 	}
-	mygo.App.SetName("TB Verify · P0")
+	mygo.App.SetName("tb-verify")
 	mygo.App.WhenReady(func() {
 		mygo.Theme.SetSource(mygo.ThemeSource(theme))
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title: "TB Verify · P0", Width: width, Height: height, MinWidth: 960, MinHeight: 640,
+			Title: "tb-verify", Width: width, Height: height, MinWidth: 960, MinHeight: 640,
 			Content: ui.View(state.view),
 		})
 		win.OnClosed(mygo.App.Quit)

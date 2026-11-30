@@ -414,11 +414,7 @@ def test_no_window_flag_matches_platform():
 
 
 def test_all_subprocess_calls_hide_console():
-    """connect 里每个子进程调用都要带 creationflags。
-
-    打包后是 --windowed exe，没有控制台；子进程默认会各自开一个可见窗口，
-    ping 一次闪一个。这条测试防的是以后新增调用时漏掉。
-    """
+    """connect 的子进程调用须在 Windows 上隐藏控制台。"""
     tree = ast.parse(inspect.getsource(connect))
     calls = [
         node for node in ast.walk(tree)
@@ -431,36 +427,20 @@ def test_all_subprocess_calls_hide_console():
     assert calls, "connect 里应当有子进程调用"
     for call in calls:
         assert any(kw.arg == "creationflags" for kw in call.keywords), (
-            f"core/connect.py:{call.lineno} 的子进程调用没带 creationflags，"
-            f"打包后会闪黑窗"
+            f"core/connect.py:{call.lineno} 的子进程调用没带 creationflags"
         )
 
 
-def test_ui_uses_one_shot_check_not_polling():
-    """界面侧不得回到长轮询（那是黑窗频闪的根源）。"""
-    src = (Path(__file__).resolve().parent.parent / "ui" / "main_window.py").read_text(
-        encoding="utf-8"
-    )
-    assert "verify_unplugged" in src
-    assert "wait_for_unplug" not in src
-
-
 def test_runtime_modules_have_no_unescaped_subprocess():
-    """打包产物里的每个子进程调用都要带 creationflags。
-
-    打包后是 `--windowed` exe，没有控制台；子进程默认会各自开一个可见窗口，
-    ping 一次闪一个。
-
-    扫描范围从 `build.py` 的 `DATA_DIRS` 与 `CHECK_MODULES` 推导 ——
-    **单一来源**。上一版写死 `core/checks/ui`，漏了 `probes/`，
-    而它是随 exe 分发的资源（`DATA_DIRS = ["products", "report", "probes", "assets"]`）。
+    """检测核心、检测项及探针的子进程调用须在 Windows 上隐藏控制台。
 
     两类形式盲区一并堵上：
     - `from subprocess import run` 后直接 `run(...)`（通过解析 import 表识别）
     - `creationflags=0` 字面量（Windows 上等于没设，照样闪黑窗）
     """
     root = Path(__file__).resolve().parent.parent
-    targets = _packaged_python_files(root)
+    targets = sorted(path for name in ("core", "checks", "probes")
+                     for path in (root / name).rglob("*.py"))
     assert targets, "推导出的运行时包目录为空，测试本身失效"
 
     offenders = []
@@ -483,23 +463,6 @@ def test_runtime_modules_have_no_unescaped_subprocess():
     assert not offenders, (
         "以下子进程调用会闪黑窗：" + "；".join(offenders)
     )
-
-
-def _packaged_python_files(root: Path) -> list:
-    """从 build.py 推导出会被打包的 Python 文件。
-
-    不写死包名：`build.py` 改了数据目录或检测模块清单时，这里自动跟上。
-    """
-    import build as build_mod
-
-    files = []
-    for pkg in ("core", "checks", "ui"):
-        files.extend((root / pkg).glob("*.py"))
-    for name in build_mod.DATA_DIRS:
-        d = root / name
-        if d.is_dir():
-            files.extend(d.glob("*.py"))
-    return sorted(set(files))
 
 
 def _subprocess_aliases(tree) -> set:

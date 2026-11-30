@@ -56,16 +56,15 @@ from .ssh import Remote, shquote
 # -------------------------------------------------------------------------
 # 2026-11-07 实车测试发现：同一个 `netsh wlan show interfaces`，
 #   · 在 UTF-8 代码页的终端里跑 → 输出**英文**（`State : connected`）
-#   · 在无控制台的 windowed 环境（打包后的 exe）里跑 → 输出**中文 GBK**
+#   · 在无控制台环境里跑 → 输出**中文 GBK**
 #     （`系统上有 1 个接口` / `状态 : 已连接`）
 # 代码原先硬用 encoding="utf-8"，GBK 字节被解成乱码，
 # `已连接` 匹配不上 → `connected=False` → 有线模式报「读不到电脑当前连接的 WiFi」。
 # 先按 utf-8 试，失败按 gbk 再试；两者覆盖英文与中文 Windows。
 _NATIVE_ENCODINGS = ("utf-8", "gbk", "cp936")
 
-# GUI 程序（打包后的 --windowed exe）每起一个控制台子进程，Windows 都会给
-# 它配一个可见的控制台窗口 —— ping 一次闪一个黑窗。WiFi 探测与拔线确认会
-# 反复调 ping/netsh，黑窗频闪观感很差，所以统一带 CREATE_NO_WINDOW。
+# WiFi 探测与拔线确认会反复运行 ping/netsh。在 Windows 上使用
+# CREATE_NO_WINDOW，避免无控制台的宿主为每个子进程弹出窗口。
 # 非 Windows 上该常量为 0，而 POSIX 的 creationflags 必须为 0，传 0 合法。
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

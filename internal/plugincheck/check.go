@@ -148,7 +148,7 @@ func (m manifest) compatible(target string) error {
 		}
 	}
 	if len(m.Permissions.NetworkHosts) != 0 || len(m.Permissions.HelperIDs) != 0 {
-		return errors.New("P0 check only supports in-memory capabilities; network/helper permissions unavailable")
+		return errors.New("tb-verify only supports in-memory plugin capabilities; network/helper permissions unavailable")
 	}
 	return nil
 }

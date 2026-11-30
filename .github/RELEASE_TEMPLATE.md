@@ -8,9 +8,9 @@
 
 | 文件 | 平台与用途 |
 | --- | --- |
-| `tb-verify-vX.Y.Z-linux-{amd64,arm64}.tar.gz` | Linux MyGo P0 |
-| `tb-verify-vX.Y.Z-windows-amd64.zip` | Windows MyGo P0 |
-| `tb-verify-vX.Y.Z-darwin-{amd64,arm64}.tar.gz` | macOS MyGo P0 |
+| `tb-verify-vX.Y.Z-linux-{amd64,arm64}.tar.gz` | Linux 桌面端与 CLI |
+| `tb-verify-vX.Y.Z-windows-amd64.zip` | Windows 桌面端与 CLI |
+| `tb-verify-vX.Y.Z-darwin-{amd64,arm64}.tar.gz` | macOS 桌面端与 CLI |
 | 各归档对应的 `.sha256` 文件 | 归档 SHA-256 校验值 |
 
 ## 验证与限制

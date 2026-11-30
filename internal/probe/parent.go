@@ -14,7 +14,7 @@ import (
 )
 
 type Options struct {
-	// Fault injection for the P0 probe, triggered by the first progress
+	// Fault injection for the subprocess probe, triggered by the first progress
 	// event sent from inside JS. The default waits for the result.
 	CancelOnProgress bool
 	CloseOnProgress  bool

@@ -6,7 +6,7 @@ import type {
   PluginDescriptor, PlanInput, Plan, StepInput, StepResult,
 } from "./protocol-v1.ts";
 
-// SDK signatures describe v1; the P0 worker only exposes an in-memory progress stub.
+// SDK signatures describe v1; the current worker only exposes an in-memory progress stub.
 export interface Host {
   progress(event: HostProgressInput): void;
   log(event: HostLogInput): void;

@@ -29,7 +29,7 @@ func Serve(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return w.reply(hello.ID, nil, fail("INCOMPATIBLE", "unsupported handshake"))
 	}
-	// The P0 worker accepts peers that can receive the v1 frame budget.
+	// The worker accepts peers that can receive the v1 frame budget.
 	if peer.MaxFrameBytes != MaxFrameBytes {
 		return w.reply(hello.ID, nil, fail("INCOMPATIBLE", "incompatible frame budget"))
 	}

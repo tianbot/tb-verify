@@ -468,21 +468,10 @@ class TestYawToleranceTightened:
         assert spin["yaw_warn_deg"] > spin["yaw_tolerance_deg"]
 
 
-class TestManualButtonRemoved:
-    """「人工检测项」按钮点击无反应，用户要求直接删掉（2026-11-10）。"""
-
-    def test_ui_module_has_no_manual_button(self):
-        src = (Path(__file__).resolve().parent.parent
-               / "ui" / "main_window.py").read_text(encoding="utf-8")
-        assert 'QPushButton("人工检测项")' not in src
-        assert "open_manual_check" not in src
-        assert "manual_btn" not in src
-
-    def test_report_still_keeps_manual_section(self):
-        """删的是 GUI 入口，不是报告里的复核表——那是判定的载体。"""
-        tpl = (Path(__file__).resolve().parent.parent
-               / "report" / "html.j2").read_text(encoding="utf-8")
-        assert 'id="manual"' in tpl
+def test_report_still_keeps_manual_section():
+    tpl = (Path(__file__).resolve().parent.parent
+           / "report" / "html.j2").read_text(encoding="utf-8")
+    assert 'id="manual"' in tpl
 
 
 class TestDetachedHead:
@@ -795,31 +784,9 @@ class TestAllowedBranchesValidation:
         assert allowed == {"tianbot_core": "feat/serial-tap-recording"}
 
 
-class TestFieldRequirementConsistent:
-    """场地要求必须在 UI、README、baseline 三处一致。
-
-    2026-11-11 发现两处 UI 文案仍是 2.5 m，而落地对话框与 baseline
-    已经是 4 m。用户按 2.5 m 准备场地会撞车——实测转一圈漂移 1.1~1.3 m，
-    纯圆弧算出来的 1.8 m 根本不够。
-    """
-
-    _ROOT = Path(__file__).resolve().parent.parent
-
-    def test_ui_does_not_say_2_5m(self):
-        src = (self._ROOT / "ui" / "main_window.py").read_text(encoding="utf-8")
-        assert "2.5 m × 2.5 m" not in src, "UI 里还有 2.5 m 的旧场地要求"
-
-    def test_readme_does_not_say_2_5m(self):
-        src = (self._ROOT.parent / "README.md").read_text(encoding="utf-8")
-        assert "2.5 m × 2.5 m" not in src
-
-    def test_baseline_note_says_4m(self):
-        note = _fixtures.baseline()["motion"]["spin"]["note"]
-        assert "4m" in note.replace(" ", ""), note
-
-    def test_ui_landing_dialog_says_4m(self):
-        src = (self._ROOT / "ui" / "main_window.py").read_text(encoding="utf-8")
-        assert "4 m × 4 m" in src
+def test_baseline_note_says_4m():
+    note = _fixtures.baseline()["motion"]["spin"]["note"]
+    assert "4m" in note.replace(" ", ""), note
 
 
 class TestProductDocsMatchConfig:

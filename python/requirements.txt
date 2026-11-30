@@ -2,12 +2,9 @@ paramiko>=2.8
 Jinja2>=3.0
 PyYAML>=5.4
 psutil>=5.9
-PyQt5>=5.15
 
 # 说明：车辆端不需要安装任何依赖，probes/ 下的脚本只用 Python 标准库 + rospy。
 # rospy 在 source /opt/ros/noetic/setup.bash 之后才可见，程序会自动处理。
 
 # psutil 用于有线模式检测本机 USB 网段。缺失时会退化为纯 ping 判断，
 # 功能仍可用，只是有线连接检测稍不精确。
-
-# 打包 exe 时另外需要：pip install pyinstaller

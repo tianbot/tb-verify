@@ -188,5 +188,5 @@ jobs:
           fi
           sha256sum --check --strict ./*.sha256
           gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
-            --notes "MyGo P0 technical preview for simulated workflows. Each platform archive has a matching SHA-256 checksum." \
+            --notes "tb-verify desktop and CLI for simulated workflows. Each platform archive has a matching SHA-256 checksum." \
             ./*

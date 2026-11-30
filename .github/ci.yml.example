@@ -15,11 +15,10 @@ concurrency:
 
 env:
   PYTHONUTF8: '1'
-  QT_QPA_PLATFORM: offscreen
 
 jobs:
   full:
-    name: Full tests and source self-check (${{ matrix.os }})
+    name: Python tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -33,22 +32,15 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: python/requirements.txt
-      - name: Install Linux Qt runtime libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libxkbcommon0
       - name: Install dependencies
         run: python -m pip install -r python/requirements.txt pytest
       - name: Check agent rules and bridges
         run: python tools/check_agent_rules.py
       - name: Run full tests
         run: python -m pytest -q
-      - name: Check source resources and UI entry
-        run: python python/app.py --self-check
 
   platform:
-    name: MyGo platform P0 (Go)
+    name: tb-verify (Go)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

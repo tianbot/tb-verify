@@ -19,10 +19,7 @@ if voltage_stop and not force_motion:
 改后：第 16 项电压仍独立判定（低电压判 FAIL、仍是阻断交付项），
 但不再阻止第 20 项执行；只把当时的电压记进测量项作为背景。
 
-为什么必须守住这条：`force_motion` 在 GUI 里没有任何问答项
-（`ui/main_window.py` 从不写 `answers["force_motion"]`），
-所以那两条一旦触发就是死路 —— 低电压/读不到电压时，
-运动项永远 SKIP，用户没有任何办法在界面上绕过。
+运动项仍须满足人工授权与场地确认，低电压结论由电压项单独记录。
 """
 
 import sys

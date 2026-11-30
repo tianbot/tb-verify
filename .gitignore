@@ -9,10 +9,9 @@ test records/
 _*.png
 diag.txt
 
-# PyInstaller 构建产物
+# 构建与发布产物
 build/
 dist/
-*.spec
 
 # Go 命令的默认构建产物
 /tb-verify
