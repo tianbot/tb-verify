@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -25,6 +26,8 @@ var catalog = map[string]capability{
 	"sim.base":   {1, "sim.base.read"},
 	"sim.serial": {1, "sim.serial.read"},
 }
+
+const HostAPIVersion = "1.0"
 
 type Result struct {
 	ID            string `json:"id"`
@@ -123,8 +126,10 @@ func (m manifest) compatible(target string) error {
 	if !semver.IsValid(v) || strings.SplitN(v, "+", 2)[0] != semver.Canonical(v) {
 		return fmt.Errorf("invalid SemVer: %q", m.Version)
 	}
-	if m.APIVersion != "1.0" {
-		return fmt.Errorf("unsupported plugin API %q", m.APIVersion)
+	requiredAPI := "v" + m.APIVersion
+	hostAPI := "v" + HostAPIVersion
+	if semver.Major(requiredAPI) != semver.Major(hostAPI) || semver.Compare(requiredAPI, hostAPI) > 0 {
+		return fmt.Errorf("unsupported plugin API %q (host supports %s)", m.APIVersion, HostAPIVersion)
 	}
 	if !slices.Contains(m.Requires.Platforms, target) {
 		return fmt.Errorf("platform not declared: %s", target)
@@ -211,6 +216,38 @@ func Check(filename, target string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	return checkSnapshot(s, target)
+}
+
+func CheckRoot(root *os.Root, target string) (Result, error) {
+	s := newSnapshot()
+	if err := scanDir(root, s); err != nil {
+		return Result{}, err
+	}
+	return checkSnapshot(s, target)
+}
+
+func Stage(filename, target string, dest *os.Root) (Result, error) {
+	s, err := scan(filename)
+	if err != nil {
+		return Result{}, err
+	}
+	result, err := checkSnapshot(s, target)
+	if err != nil {
+		return Result{}, err
+	}
+	for name, data := range s.files {
+		if err := dest.MkdirAll(path.Dir(name), 0700); err != nil {
+			return Result{}, err
+		}
+		if err := dest.WriteFile(name, data, 0600); err != nil {
+			return Result{}, err
+		}
+	}
+	return result, nil
+}
+
+func checkSnapshot(s *snapshot, target string) (Result, error) {
 	m, err := readAs[manifest](s, "plugin.json", "Manifest")
 	if err != nil {
 		return Result{}, err

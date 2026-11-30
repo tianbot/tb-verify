@@ -34,6 +34,15 @@ go test -race ./...
 
 Windows 构建输出使用 `tb-verify.exe`。`check` 的 `os/arch` 参数可省略，默认使用本机平台。`sim-base` 和 `sim-serial` 均声明 `linux/amd64`、`windows/amd64` 和 `darwin/arm64`。在 Linux arm64 或 Intel macOS 上验证这两个样例时，显式传入 `linux/amd64`，与发布工作流一致。`smoke` 用本机子进程验证 JS/TS 探针。无图形会话的 Linux 可安装 `xvfb` 与 `xauth`，然后执行 `xvfb-run -a go run ./cmd/tb-verify ui -auto-close 2s`。
 
+使用 `plugin` 子命令在本机平台管理离线开发包。默认版本库位于系统用户配置目录下的 `tb-verify/plugins`，也可指定 `-root`。安装更新版本时保留旧版，可按版本解析或卸载。卸载保留插件数据。安装同样支持包含包根文件的 `.zip`。
+
+```bash
+go run ./cmd/tb-verify plugin install ./product-plugins/sim-base
+go run ./cmd/tb-verify plugin list
+go run ./cmd/tb-verify plugin resolve org.tianbot.demo-base
+go run ./cmd/tb-verify plugin uninstall org.tianbot.demo-base 0.1.0
+```
+
 安装 Python 检测模块依赖并运行完整回归：
 
 ```bash
