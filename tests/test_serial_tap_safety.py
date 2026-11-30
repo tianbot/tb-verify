@@ -295,6 +295,30 @@ def test_from_mcu_drops_oldest_when_backlog_exceeds_limit(tap, monkeypatch):
     assert inst.pending_dropped > 0                 # 旧的被丢并计数
 
 
+def test_capture_queue_is_bounded_without_writing_on_forwarding_thread(tap):
+    module, inst = tap
+    destination = object()
+    for _ in range(module.MAX_LOG_QUEUE + 1):
+        inst._record(destination, b"raw", "written_to_mcu")
+    assert inst.log_queue.qsize() == module.MAX_LOG_QUEUE
+    assert inst.log_dropped == 3
+    assert inst.log_queue.get_nowait() == (destination, b"raw")
+
+
+def test_partial_serial_send_records_only_bytes_written(tap, monkeypatch):
+    from types import SimpleNamespace
+
+    module, inst = tap
+    destination = object()
+    inst.log_to_mcu = destination
+    inst.ser = SimpleNamespace(write=lambda data: 2)
+    monkeypatch.setattr(module.os, "read", lambda *args: b"frame")
+    with pytest.raises(module.TapFatal, match="serial_short_write"):
+        inst._to_mcu()
+    assert inst.count_to_mcu == 2
+    assert inst.log_queue.get_nowait() == (destination, b"fr")
+
+
 def test_loop_uses_poll_not_select(tree: ast.Module):
     """必须用 poll 而不是 select。
 

@@ -35,6 +35,8 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
+from threading import Lock
 
 DEFAULT_SCAN_TOPIC = "/tianracer/scan"
 
@@ -59,7 +61,9 @@ SLIP_DRIFT_NOTE_M = 1.30
 # 若某天发现轨迹确实外扩（例如打滑方向相反），再打开并重新标定数值。
 SLIP_INFLATE = False
 
-FAR_M = 30.0
+MIN_VALID_FRAMES = 3
+MAX_SCAN_AGE = 0.5
+MAX_BEAM_GAP = math.radians(3)
 
 SECTORS = [
     ("front", -22.5, 22.5),
@@ -74,21 +78,37 @@ SECTORS = [
 ]
 
 
-def valid_range(value) -> bool:
-    return value is not None and math.isfinite(value) and 0.0 < value < FAR_M
+def valid_beams(scan):
+    start, step = scan.angle_min, scan.angle_increment
+    low, high = getattr(scan, "range_min", None), getattr(scan, "range_max", None)
+    if (low is None or high is None or
+            not all(map(math.isfinite, (start, step, low, high))) or
+            not 0 < abs(step) <= MAX_BEAM_GAP or not 0 <= low < high):
+        return []
+    return [((start + index * step) % math.tau, value)
+            for index, value in enumerate(scan.ranges)
+            if value is not None and math.isfinite(value) and low <= value <= high
+            and value > 0]
 
 
-def sector_min(scan, lo_deg, hi_deg):
-    best = None
-    angle = scan.angle_min
-    for r in scan.ranges:
-        deg = math.degrees(angle)
-        in_sector = (lo_deg <= deg <= hi_deg) if lo_deg <= hi_deg else \
-                    (deg >= lo_deg or deg <= hi_deg)
-        if in_sector and valid_range(r):
-            best = r if best is None else min(best, r)
-        angle += scan.angle_increment
-    return best
+def has_coverage(beams):
+    if len(beams) < 2:
+        return False
+    angles = sorted(angle for angle, _ in beams)
+    return all(
+        end - start <= MAX_BEAM_GAP
+        for start, end in zip(angles, angles[1:] + [angles[0] + math.tau])
+    )
+
+
+def fresh_stamp(stamp, now):
+    return math.isfinite(stamp) and stamp > 0 and 0 <= now - stamp <= MAX_SCAN_AGE
+
+
+def sector_min(beams, lo_deg, hi_deg):
+    return min((distance for angle, distance in beams
+                if lo_deg <= (math.degrees(angle) + 180) % 360 - 180 <= hi_deg),
+               default=None)
 
 
 def car_points():
@@ -103,7 +123,7 @@ def car_points():
 
 def annulus(turn_radius: float):
     """绕回转中心转整圈时，车体扫过的圆环内/外半径。"""
-    inner = abs(turn_radius - HALF_WIDTH)
+    inner = max(0.0, turn_radius - HALF_WIDTH)
     outer = 0.0
     for x, y in car_points():
         d = math.hypot(x, y - turn_radius)
@@ -117,11 +137,15 @@ def swept_check(scan, steer_rad, speed, seconds, wheelbase=WHEELBASE):
     把每个雷达点从「车体坐标系」变换到「回转中心坐标系」，
     看它是否落在「扫过的扇形环」里。落入即视为会碰。
     """
-    if abs(steer_rad) < 1e-3:
-        return {"verdict": "unknown", "reason": "转角为 0，是直线"}
+    if (not all(map(math.isfinite, (steer_rad, speed, seconds, wheelbase))) or
+            not 1e-3 <= abs(steer_rad) < math.pi / 2 or speed == 0 or
+            seconds <= 0 or wheelbase <= 0):
+        return {"verdict": "unknown", "reason": "无效或不支持的运动参数"}
 
     turn_radius = wheelbase / math.tan(abs(steer_rad))
     inner, outer = annulus(turn_radius)
+    inner = max(0.0, inner - SAFETY_MARGIN)
+    outer += SAFETY_MARGIN
 
     omega = abs(speed) / turn_radius                    # rad/s
     sweep_deg = math.degrees(omega * seconds)           # 扫过角度
@@ -142,25 +166,22 @@ def swept_check(scan, steer_rad, speed, seconds, wheelbase=WHEELBASE):
     conflict = None      # 最近的点离环中线的距离，负数=在环内
     margin = None        # 环外最近障碍到环边缘的距离
     hits = 0
-    angle = scan.angle_min
-    for r in scan.ranges:
-        deg = math.degrees(angle)
-        angle += scan.angle_increment
-        if not valid_range(r):
-            continue
+    beams = valid_beams(scan)
+    coverage = has_coverage(beams) and scan.range_max >= turn_radius + outer + slip_allow
+    corner_radius = max(math.hypot(x, y) for x, y in car_points()) + SAFETY_MARGIN
+    corner_margin = (math.degrees(math.asin(corner_radius / turn_radius))
+                     if corner_radius < turn_radius else 180.0)
+    turn_sign = sign if speed > 0 else -sign
+    for angle, r in beams:
         # 雷达点（车体坐标；忽略雷达自身 0.175 m 前移，偏保守）
-        px = r * math.cos(math.radians(deg))
-        py = r * math.sin(math.radians(deg))
+        px = r * math.cos(angle)
+        py = r * math.sin(angle)
         vx, vy = px, py - cy
         dist = math.hypot(vx, vy)
         point_ang = math.degrees(math.atan2(vy, vx))
-        if sign > 0:                     # 左转：绕中心逆时针
-            start = -90.0
-            delta = (point_ang - start) % 360.0
-        else:                            # 右转：顺时针
-            start = 90.0
-            delta = (start - point_ang) % 360.0
-        if delta > sweep_deg + 5:        # 5° 余量：弧外的不算
+        start = -90.0 * sign
+        delta = ((point_ang - start) * turn_sign + corner_margin) % 360.0
+        if delta > sweep_deg + 2 * corner_margin:
             continue
 
         outer_with_slip = outer + slip_allow
@@ -173,9 +194,10 @@ def swept_check(scan, steer_rad, speed, seconds, wheelbase=WHEELBASE):
             gap = min(abs(dist - inner), abs(dist - outer_with_slip))
             margin = gap if margin is None else min(margin, gap)
 
-    verdict = "unsafe" if hits else "safe"
+    verdict = "unsafe" if hits else "safe" if coverage else "unknown"
     return {
         "verdict": verdict,
+        "coverage": coverage,
         "conflict_m": round(conflict, 3) if conflict is not None else None,
         "margin_m": round(margin, 3) if margin is not None else None,
         "points_in_sweep": hits,
@@ -194,9 +216,10 @@ def swept_check(scan, steer_rad, speed, seconds, wheelbase=WHEELBASE):
 
 
 def analyse(scan, steer=None, speed=None, seconds=None):
+    beams = valid_beams(scan)
     sectors = {}
     for name, lo, hi in SECTORS:
-        d = sector_min(scan, lo, hi)
+        d = sector_min(beams, lo, hi)
         if name in sectors and sectors[name] is not None and d is not None:
             sectors[name] = min(sectors[name], d)
         elif name not in sectors or sectors[name] is None:
@@ -237,7 +260,7 @@ def main():
         return
 
     topic = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_SCAN_TOPIC
-    samples = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+    samples = max(MIN_VALID_FRAMES, int(sys.argv[2])) if len(sys.argv) > 2 else 10
     steer = float(sys.argv[3]) if len(sys.argv) > 3 else None
     speed = float(sys.argv[4]) if len(sys.argv) > 4 else None
     seconds = float(sys.argv[5]) if len(sys.argv) > 5 else None
@@ -245,46 +268,54 @@ def main():
     rospy.init_node("tt_space_probe", anonymous=True, disable_signals=True)
 
     worst = None
-    frames = [0]
+    frames = 0
+    last_stamp = 0.0
+    blocked = False
+    lock = Lock()
 
     def on_scan(msg):
-        nonlocal worst
-        info = analyse(msg, steer, speed, seconds)
-        if worst is None:
-            worst = info
-        else:
-            if info["clearance_m"] is not None and (
-                    worst["clearance_m"] is None
-                    or info["clearance_m"] < worst["clearance_m"]):
-                worst["clearance_m"] = info["clearance_m"]
-                worst["max_circle_m"] = info["max_circle_m"]
-                worst["sectors"] = info["sectors"]
-            if "sweep" in info:
-                prev = worst.get("sweep") or {}
-                cur = info["sweep"]
-                if prev.get("verdict") == "unsafe" or cur.get("verdict") == "unsafe":
-                    worst["sweep"] = cur if cur.get("verdict") == "unsafe" else prev
-                elif prev.get("margin_m") is None or (
-                        cur.get("margin_m") is not None
-                        and cur["margin_m"] < prev["margin_m"]):
-                    worst["sweep"] = cur
-        frames[0] += 1
+        nonlocal worst, frames, last_stamp, blocked
+        stamp = msg.header.stamp.to_sec()
+        with lock:
+            if blocked or stamp <= last_stamp or not fresh_stamp(stamp, rospy.get_time()):
+                return
+            if last_stamp and not fresh_stamp(last_stamp, stamp):
+                frames = 0
+                worst = None
+            last_stamp = stamp
+            info = analyse(msg, steer, speed, seconds)
+            sweep = info.get("sweep", {})
+            if sweep.get("verdict") == "unsafe":
+                worst, blocked = info, True
+                return
+            coverage = sweep.get("coverage") if sweep else has_coverage(valid_beams(msg))
+            if not coverage or (sweep and sweep.get("verdict") != "safe"):
+                frames = 0
+                worst = None
+                return
+            if worst is None or info["clearance_m"] < worst["clearance_m"]:
+                worst = info
+            frames += 1
 
-    rospy.Subscriber(topic, LaserScan, on_scan, queue_size=5)
+    subscription = rospy.Subscriber(topic, LaserScan, on_scan, queue_size=1)
 
-    deadline = rospy.Time.now().to_sec() + 10
-    while rospy.Time.now().to_sec() < deadline and frames[0] < samples:
-        if rospy.is_shutdown():
-            break
-        rospy.sleep(0.1)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not rospy.is_shutdown():
+        with lock:
+            if blocked or frames >= samples:
+                break
+        time.sleep(0.05)
+    subscription.unregister()
 
-    if worst is None:
-        print("RESULT " + json.dumps({"ok": False, "reason": "no_scan",
-                                      "detail": f"10 秒内没收到 {topic}"}))
-        return
-
-    worst.update({"ok": True, "frames": frames[0], "topic": topic})
-    print("RESULT " + json.dumps(worst, ensure_ascii=False))
+    with lock:
+        fresh = fresh_stamp(last_stamp, rospy.get_time())
+        if not blocked and (worst is None or frames < samples or not fresh
+                            or rospy.is_shutdown()):
+            print("RESULT " + json.dumps({"ok": False, "frames": frames,
+                                          "reason": "insufficient_fresh_coverage"}))
+            return
+        worst.update({"ok": True, "frames": frames, "fresh": fresh, "topic": topic})
+        print("RESULT " + json.dumps(worst, ensure_ascii=False))
 
 
 if __name__ == "__main__":

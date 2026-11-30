@@ -29,6 +29,7 @@ from . import profile as product_profile
 from . import remote as ros_remote
 from .paths import lock_file_path, make_record_dir, resource_path
 from .ssh import Remote, SSHError, shquote
+from .tap import TapSession
 from .verdict import CheckResult, Report, Status
 
 
@@ -150,6 +151,9 @@ class Context:
     # 落地段转向互校是否真的做成功（左右两圈都过）。
     # 由 checks/motion.py 写入，供 IMU / 里程计两项回填状态用。
     spin_verified: bool = False
+    spin_safety_failure: bool = False
+    spin_abort_path: str = ""
+    tap_session: Optional[TapSession] = None
     # 落地段是否执行过（用于区分「没做」和「做了但没通过」）
     ground_attempted: bool = False
     # 架空段结束后调用，返回值决定是否继续落地段。None 表示不询问。
@@ -362,18 +366,6 @@ class Runner:
             ctx.remote.run(f"rm -f {shquote(ros_remote.VOLTAGE_TAP_PATH)}",
                            record=False)
 
-            # 同理清掉串口桥接的日志目录（第 12 项）。
-            # 不清的话，只要现场手工跑过一次 tap_probe，之后每次检测
-            # 第 12 项都会把那份旧数据当成本次结果判 PASS
-            # —— 报告会写「链路正常」并附上一排陈旧电压值。
-            # 这是 Round 10 审查发现的伪验证，比单纯 SKIP 更危险。
-            # 无条件清（不看开关）：残留本身就是垃圾，清掉最安全。
-            tap_cfg = getattr(getattr(profile, "ros", None), "tap", None)
-            if tap_cfg is not None:
-                # log_dir 来自 profile，只校验了「绝对路径」，没禁空格。
-                # 这是 rm -rf，必须加引号 —— 否则 /tmp/my tap 会变成删两个路径。
-                ctx.remote.run(f"rm -rf {shquote(tap_cfg.log_dir)}", record=False)
-
             self._run_static_phase(ctx)
             if self._should_abort():
                 return
@@ -420,6 +412,18 @@ class Runner:
                 )
             except Exception:
                 pass
+
+            if ctx.tap_session:
+                try:
+                    if not ctx.tap_session.cleanup(ctx.remote):
+                        ctx.say("⚠ 本轮串口采集目录未能清理")
+                except Exception as exc:
+                    ctx.say(f"⚠ 本轮串口采集目录未能清理：{exc}")
+            if ctx.spin_abort_path:
+                try:
+                    ctx.remote.run(f"rm -f -- {shquote(ctx.spin_abort_path)}", record=False)
+                except Exception:
+                    pass
 
             # 使用痕迹清理。必须插在这里：
             #   - roslaunch 已停——否则清掉的日志马上又被写回来
@@ -593,11 +597,14 @@ class Runner:
             try:
                 # 先通知探针自己停：转圈探针 20 Hz 发指令，
                 # 直接发零速会被它覆盖，车停不下来。
-                quick.run("touch /tmp/tt_spin_abort", timeout=8, record=False)
+                abort_path = self._ctx.spin_abort_path
+                abort_ok = not abort_path or quick.run(
+                    f"touch -- {shquote(abort_path)}", timeout=8, record=False).ok
                 cmd_topic = (self.profile.ros.topic("cmd")
                              if self.profile else "/tianracer/ackermann_cmd")
+                sent = False
                 for _ in range(2):
-                    quick.run(
+                    command = quick.run(
                         ros_remote.ros(
                             f"timeout 3 rostopic pub -1 {cmd_topic} "
                             "ackermann_msgs/AckermannDrive "
@@ -606,7 +613,8 @@ class Runner:
                         ),
                         timeout=12, record=False,
                     )
-                stop_ok = True
+                    sent = sent or command.ok
+                stop_ok = abort_ok and sent
             finally:
                 quick.close()
         except Exception:
@@ -675,7 +683,17 @@ class Runner:
             # 之前这里残留了一次机械替换的错误调用（多传了 ctx.remote
             # 和写死的包名），异常被 start_launch 的 except 吞掉，
             # 表现为「roslaunch 完全没执行、日志文件不生成」。
-            ros_remote.start_launch(ctx.remote, profile)
+            tap = getattr(profile.ros, "tap", None)
+            if tap and tap.enabled:
+                try:
+                    ctx.tap_session = TapSession.create(ctx.remote, tap.log_dir)
+                except SSHError as exc:
+                    ctx.say(f"⚠ 无法启动本轮串口采集：{exc}")
+            if ctx.tap_session:
+                ros_remote.start_launch(ctx.remote, profile,
+                                        tap_dir=ctx.tap_session.directory)
+            else:
+                ros_remote.start_launch(ctx.remote, profile)
             # 先等 rosmaster 真的监听 11311，再抢订阅电压。
             # 直接 tap 会立即报 Unable to communicate 并退出，tap 白做（Round 3）。
             # hint 提到外层：bringup 失败时它要写进 result.detail
@@ -809,7 +827,8 @@ class Runner:
         if not dependents:
             return
 
-        verified = bool(getattr(ctx, "spin_verified", False))
+        verified = (bool(getattr(ctx, "spin_verified", False))
+                    and not getattr(ctx, "spin_safety_failure", False))
         for item in dependents:
             if verified:
                 # 回填成**转 PENDING 之前的状态**，不是一律 PASS。

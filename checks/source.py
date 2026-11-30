@@ -52,7 +52,7 @@ _DIVERGED = "分叉"
 _UNKNOWN = "读取失败"
 
 # ls-remote 的 SHA 行：<40 位十六进制>\t<ref>
-_SHA_LINE = re.compile(r"^([0-9a-f]{7,40})\s+(\S+)")
+_SHA_LINE = re.compile(r"^([0-9a-f]{40})\s+(\S+)$")
 # 输出里出现这些词说明远端真的报错了（不是「分支不存在」）
 _FAIL_HINTS = ("fatal:", "error:", "permission denied",
                "could not read", "authentication failed")
@@ -80,9 +80,10 @@ def _probe_script(path: str) -> str:
     """
     return (
         "cd " + _remote_path(path) + " 2>/dev/null || exit 3\n"
-        'echo "BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"\n'
-        'echo "HEAD=$(git rev-parse HEAD 2>/dev/null)"\n'
-        "echo \"SHORT=$(git log -1 --format='%h %ad' --date=short 2>/dev/null)\"\n"
+        'branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || exit $?\n'
+        'head=$(git rev-parse HEAD 2>/dev/null) || exit $?\n'
+        "summary=$(git log -1 --format='%h %ad' --date=short 2>/dev/null) || exit $?\n"
+        'printf "BRANCH=%s\\nHEAD=%s\\nSHORT=%s\\n" "$branch" "$head" "$summary"\n'
         "echo \"UP=$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null)\"\n"
         "echo '---STATUS---'\n"
         "git status --short 2>/dev/null\n"
@@ -101,13 +102,6 @@ def _parse_local(out: str):
     return vals, changes
 
 
-def _int(text: str) -> int:
-    try:
-        return int((text or "").strip().splitlines()[0])
-    except (ValueError, IndexError):
-        return 0
-
-
 def _remote_url(remote_runner, path: str, remote: str):
     """取 remote 地址。返回 (url, 状态)。
 
@@ -121,30 +115,20 @@ def _remote_url(remote_runner, path: str, remote: str):
     """
     res = remote_runner.run(
         "cd " + _remote_path(path) + " 2>/dev/null || exit 3\n"
-        f"git remote get-url {shquote(remote)} 2>&1\n"
-        "echo RC=$?",
+        f"git remote get-url {shquote(remote)} 2>&1",
         timeout=15, record=False,
     )
     text = (res.stdout or "").strip()
-    m = re.search(r"RC=(\d+)", text)
-    body = re.sub(r"RC=\d+$", "", text).strip()
-    if not m:
-        return "", "failed"
-    rc = int(m.group(1))
-    if rc == 0 and body:
-        return body.splitlines()[0].strip(), "ok"
-    if rc != 0 and not body:
-        # get-url 对不存在的 remote 报「No such remote」并返回 2；
-        # 但 2>&1 后 body 里会有这句话，所以空 body + 非 0 才是「完全没有」。
-        return "", "failed"
-    if "no such remote" in body.lower():
+    if res.ok and text:
+        return text.splitlines()[0].strip(), "ok"
+    if res.exit_code == 2 and "no such remote" in text.lower():
         return "", "missing"
     return "", "failed"
 
 
 def _known_head(head: str) -> str:
     """把本地 HEAD 限制成 SHA 才能拼进 rev-list 的范围。"""
-    return head if re.fullmatch(r"[0-9a-f]{7,40}", head or "") else ""
+    return head if re.fullmatch(r"[0-9a-f]{40}", head or "") else ""
 
 
 def _remote_head(remote_runner, path: str, remote: str, branch: str):
@@ -205,7 +189,7 @@ def _has_commit(remote_runner, path: str, sha: str):
         timeout=15, record=False,
     )
     m = re.search(r"RC=(\d+)", res.stdout or "")
-    if not m:
+    if not res.ok or not m:
         return None
     rc = int(m.group(1))
     if rc == 0:
@@ -228,7 +212,7 @@ def _ancestor(remote_runner, path: str, older: str, newer: str):
         timeout=15, record=False,
     )
     m = re.search(r"RC=(\d+)", res.stdout or "")
-    if not m:
+    if not res.ok or not m:
         return None
     rc = int(m.group(1))
     if rc == 0:
@@ -238,27 +222,43 @@ def _ancestor(remote_runner, path: str, older: str, newer: str):
     return None
 
 
-def _count(remote_runner, path: str, rng: str) -> int:
+def _count(remote_runner, path: str, rng: str):
     res = remote_runner.run(
         "cd " + _remote_path(path) + " 2>/dev/null && "
         f"git rev-list --count {rng}",
         timeout=15, record=False,
     )
-    return _int(res.stdout)
+    text = (res.stdout or "").strip()
+    return int(text) if res.ok and re.fullmatch(r"[0-9]+", text) else None
 
 
-def _short_shas(remote_runner, path: str, rng: str) -> set:
-    """列出一个 commit 范围里的短 sha（7 位，小写）。
-
-    用于 known_divergences 比对：光有「领先 2 个」不够，
-    还得知道是哪 2 个，才能判断是不是已确认等价的那几个。
-    """
+def _commit_shas(remote_runner, path: str, rng: str):
     res = remote_runner.run(
         "cd " + _remote_path(path) + " 2>/dev/null && "
-        f"git rev-list --abbrev-commit --abbrev=7 {rng} 2>/dev/null",
+        f"git rev-list {rng} 2>/dev/null",
         timeout=20, record=False,
     )
-    return {ln.strip().lower() for ln in (res.stdout or "").splitlines() if ln.strip()}
+    hashes = (res.stdout or "").split()
+    if not res.ok or any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in hashes):
+        return None
+    return set(hashes)
+
+
+def _declared_commits_cover(remote_runner, path, actual, allowed):
+    for sha in actual:
+        if sha in allowed:
+            continue
+        prefix = next((entry for entry in allowed if sha.startswith(entry)), None)
+        if not prefix:
+            return False
+        res = remote_runner.run(
+            "cd " + _remote_path(path) + " 2>/dev/null && "
+            f"git rev-parse --verify {shquote(prefix + '^{commit}')}",
+            timeout=15, record=False,
+        )
+        if not res.ok or (res.stdout or "").strip() != sha or (res.stderr or "").strip():
+            return False
+    return True
 
 
 def _compare(remote_runner, path: str, head: str, remote_sha: str):
@@ -285,16 +285,16 @@ def _compare(remote_runner, path: str, head: str, remote_sha: str):
     if anc is None:
         return _UNKNOWN, 0
     if anc:
-        return _AHEAD, _count(remote_runner, path, f"{remote_sha}..{head}")
+        relation, bounds = _AHEAD, f"{remote_sha}..{head}"
+    else:
+        anc = _ancestor(remote_runner, path, head, remote_sha)
+        if anc is None:
+            return _UNKNOWN, 0
+        relation = _BEHIND if anc else _DIVERGED
+        bounds = f"{head}..{remote_sha}" if anc else f"{remote_sha}..{head}"
 
-    anc = _ancestor(remote_runner, path, head, remote_sha)
-    if anc is None:
-        return _UNKNOWN, 0
-    if anc:
-        return _BEHIND, _count(remote_runner, path, f"{head}..{remote_sha}")
-
-    # 两边各有对方没有的提交
-    return _DIVERGED, _count(remote_runner, path, f"{remote_sha}..{head}")
+    count = _count(remote_runner, path, bounds)
+    return (relation, count) if count else (_UNKNOWN, 0)
 
 
 def _check_known_divergence(remote_runner, path: str, head: str,
@@ -326,13 +326,16 @@ def _check_known_divergence(remote_runner, path: str, head: str,
         return None
 
     # 本地领先的（远端有、本地没合并的部分不看这里）
-    local_only = _short_shas(remote_runner, path, f"{remote_sha}..{head}")
-    remote_only = _short_shas(remote_runner, path, f"{head}..{remote_sha}")
-
-    extra_local = local_only - allowed_local
-    extra_remote = remote_only - allowed_remote
-    if extra_local or extra_remote:
-        # 有清单外的提交，不认
+    local_only = _commit_shas(remote_runner, path, f"{remote_sha}..{head}")
+    remote_only = _commit_shas(remote_runner, path, f"{head}..{remote_sha}")
+    if local_only is None or remote_only is None:
+        return None
+    if ((bool(local_only), bool(remote_only))
+            != {_AHEAD: (True, False), _BEHIND: (False, True),
+                _DIVERGED: (True, True)}.get(rel)):
+        return None
+    if (not _declared_commits_cover(remote_runner, path, local_only, allowed_local)
+            or not _declared_commits_cover(remote_runner, path, remote_only, allowed_remote)):
         return None
 
     reason = declared.get("reason") or "已确认内容等价"
@@ -341,9 +344,9 @@ def _check_known_divergence(remote_runner, path: str, head: str,
     if when:
         parts.append(f"核对于 {when}")
     if local_only:
-        parts.append("本地领先 " + ", ".join(sorted(local_only)))
+        parts.append("本地领先 " + ", ".join(sha[:12] for sha in sorted(local_only)))
     if remote_only:
-        parts.append("远端领先 " + ", ".join(sorted(remote_only)))
+        parts.append("远端领先 " + ", ".join(sha[:12] for sha in sorted(remote_only)))
     parts.append("两边清单外的提交出现时会重新报 WARN")
     return "；".join(parts)
 

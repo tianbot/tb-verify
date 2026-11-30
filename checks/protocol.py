@@ -38,20 +38,15 @@
 
 from __future__ import annotations
 
-import base64
+from collections import Counter
 
-from core.protocol import FrameParser, ParseStats, pack_type_name
+from core.protocol import BCC_ERROR_LIMIT, analyze_capture
 from core.profile import TapConfig
-from core.ssh import shquote
 from core.verdict import CheckResult, Status
 
 # 每方向最多回传这么多字节用于统计。2 MB 约 18 万帧，
 # 足够算出稳定的错误率，又不会让 SSH 传输卡住。
 MAX_FETCH_BYTES = 2 * 1024 * 1024
-
-# bcc 错帧占比超过这个值就判线路有问题。
-# 正常串口应该是 0；给 1% 容忍偶发噪声。
-BCC_ERROR_LIMIT = 0.01
 
 # 车端录音的开关环境变量名。
 # 这里是**唯一权威定义**：SKIP 文案与测试都引用它，不各自硬编码字符串。
@@ -67,52 +62,6 @@ TAP_ENV_VAR = "TIANBOT_TAP_DIR"
 TAP_PATCH_DIR = "docs/patches"
 
 
-def _fetch(ctx, path: str):
-    """把车上的二进制日志取回本地。
-
-    走 base64 而不是直接 cat —— exec_command 的 stdout 是文本管道，
-    原始二进制会被解码器改坏（0x0D/0x0A 翻译、编码替换）。
-
-    返回 `(data, state)`，state 取值：
-      - ``missing``   文件不存在 —— 真正的「未启用采集」
-      - ``empty``     文件存在但长度为 0
-      - ``ok``        取到了数据
-      - ``error``     取回失败（SSH 超时 / base64 失败）
-
-    必须区分这四种：取不回来当成「未启用」会把采集故障静默成 SKIP，
-    而 SKIP 是不影响交付判定的 —— 等于把一次失败藏起来。
-
-    存在性判断合成一条命令，省一次 SSH 往返（本项在 runtime 阶段末尾）。
-    path 来自 profile 的 log_dir，只校验过「绝对路径」，未禁空格 ——
-    一律引号包裹，否则带空格的路径会被 shell 拆成多个参数。
-    """
-    quoted = shquote(path)
-    probe = ctx.remote.run(
-        f"if [ -e {quoted} ]; then "
-        f"if [ -s {quoted} ]; then echo nonempty; else echo empty; fi; "
-        f"else echo missing; fi",
-        timeout=20, record=False,
-    ).stdout.strip()
-    if probe == "missing":
-        return b"", "missing"
-    if probe == "empty":
-        return b"", "empty"
-    if probe != "nonempty":
-        # 命令本身没跑成（SSH 不可达 / 超时）。这是传输层故障，
-        # 不是「没启用采集」，不能静默成 SKIP。
-        return b"", "error"
-
-    cmd = f"head -c {MAX_FETCH_BYTES} {quoted} 2>/dev/null | base64 -w0"
-    raw = ctx.remote.run(cmd, timeout=60, record=False).stdout
-    text = "".join((raw or "").split())
-    if not text:
-        return b"", "error"
-    try:
-        return base64.b64decode(text), "ok"
-    except Exception:
-        return b"", "error"
-
-
 def _tap_config(ctx) -> TapConfig:
     """取本产品的 tap 配置。拿不到就当成未启用。
 
@@ -125,15 +74,13 @@ def _tap_config(ctx) -> TapConfig:
     return tap if isinstance(tap, TapConfig) else TapConfig()
 
 
-def _type_breakdown(stats: ParseStats) -> str:
+def _type_breakdown(frames) -> str:
     """把类型计数拼成一行短文本。
 
     不要直接把 dict 塞进 note —— 报告表格里会变成一整行大括号，
     而 note 是要在窄列里显示的。
     """
-    if not stats.by_type:
-        return ""
-    items = sorted(stats.by_type.items(), key=lambda kv: -kv[1])
+    items = Counter(frame.name for frame in frames).most_common()
     text = "、".join(f"{name}×{count}" for name, count in items)
     return text if len(text) <= 80 else text[:77] + "…"
 
@@ -141,12 +88,6 @@ def _type_breakdown(stats: ParseStats) -> str:
 def run(ctx) -> CheckResult:
     result = CheckResult(number=12, title="通讯链路（协议层）", status=Status.PASS)
 
-    # ---- 先看开关 ----
-    # 第 12 项读的是车上的原始日志文件，而文件**存在不代表本次采过**：
-    # tap_probe 只在采集开始前清目录，如果清理没做到位（手动跑过、
-    # 中途异常退出），上一次的数据会一直留在那里。
-    # 没有开关就无法区分「本次采集」与「上次残留」，会把旧数据当本次
-    # 结果判 PASS —— 那是伪验证，比 SKIP 更危险。
     tap_cfg = _tap_config(ctx)
     if not tap_cfg.enabled:
         result.status = Status.SKIP
@@ -163,8 +104,7 @@ def run(ctx) -> CheckResult:
             f"  1. 先装车端补丁：{TAP_PATCH_DIR}/ 下按编号顺序（01 → 02），\n"
             "     用 patch -p1，装在 tianbot_core 包（底盘串口 I/O 在那里，\n"
             "     不在 tianracer_core），然后只重编该包。\n"
-            f"  2. 在 profile 的 env_overrides 里加 `{TAP_ENV_VAR}: /tmp/tap`。\n"
-            "  3. 把 `ros.tap.enabled` 改为 true。\n"
+            "  2. 把 `ros.tap.enabled` 改为 true，由自动启动流程分配采集目录。\n"
             "01 是修 raw 模式的位操作（改写 config() 里三处，等价替换），\n"
             "02 是录音本体（纯新增）。回退都是 git checkout 那两个文件再重编。\n"
             "录音在底盘节点收发路径上顺手写一份，通信路径不变，\n"
@@ -175,9 +115,14 @@ def run(ctx) -> CheckResult:
         )
         return result
 
-    tap_dir = tap_cfg.log_dir
-    to_mcu, up_state = _fetch(ctx, tap_cfg.log_path("to_mcu.raw"))
-    from_mcu, down_state = _fetch(ctx, tap_cfg.log_path("from_mcu.raw"))
+    session = getattr(ctx, "tap_session", None)
+    if session is None:
+        result.status = Status.SKIP if not getattr(ctx, "owns_bringup", True) else Status.FAIL
+        result.summary = "本轮没有经过验证的串口采集会话，无法判定链路"
+        return result
+    tap_dir = session.directory
+    to_mcu, up_state = session.fetch(ctx.remote, "to_mcu.raw", MAX_FETCH_BYTES)
+    from_mcu, down_state = session.fetch(ctx.remote, "from_mcu.raw", MAX_FETCH_BYTES)
 
     # 传输故障不能当成「未启用」—— 那会把一次采集失败藏成 SKIP。
     if "error" in (up_state, down_state):
@@ -185,7 +130,7 @@ def run(ctx) -> CheckResult:
         result.summary = "已采集但取回失败，无法判定链路"
         result.detail = (
             f"日志状态：上行 {up_state}、下行 {down_state}。\n"
-            "文件在车上存在，但取回本地失败（SSH 超时或传输解压出错）。\n"
+            "会话归属验证、文件检查或 SSH 取回失败。\n"
             "这是传输层问题，不代表协议链路异常，需重新采集。"
         )
         return result
@@ -204,40 +149,19 @@ def run(ctx) -> CheckResult:
     result.add("下行字节", str(len(from_mcu)), "B", note="下位机→上位机")
 
     # ---- 下行（下位机回传）是判断链路是否活着的关键 ----
-    down_stats = ParseStats()
-    down_parser = FrameParser(down_stats)
-    down_frames = down_parser.feed(from_mcu)
-
-    if not down_frames:
-        result.status = Status.FAIL
-        result.summary = "下位机无任何可解析回传帧"
-        result.detail = (
-            f"已收到 {len(from_mcu)} 字节，但没有一帧通过帧头/长度校验。\n"
-            "这说明波特率或帧格式不匹配，而不是「没有数据」。\n"
-            f"丢弃字节 {down_stats.dropped_bytes}，长度错误 {down_stats.length_errors}。"
-        )
-        return result
-
-    total = down_stats.frames
-    bad = down_stats.bcc_errors
-    ratio = bad / total if total else 0.0
-
-    result.add("下行帧数", str(total), note=_type_breakdown(down_stats))
-    result.add("bcc 错误", f"{bad}", note=f"{ratio:.2%}")
-
-    # ---- 上行（我们发给下位机的）用来看「有没有请求」 ----
-    up_stats = ParseStats()
-    up_parser = FrameParser(up_stats)
-    up_parser.feed(to_mcu)
-
-    # 上行空白但下行有数据：底盘节点可能根本没连上 pty，
-    # 也可能用的是别的设备。其它项会报错，但单看第 12 项会误导。
-    if not to_mcu:
-        result.add("上行告警", "上位机未发出任何帧",
-                   note="底盘节点可能未连到 pty，或设备路径不对")
-    elif up_stats.frames == 0:
-        result.add("上行告警", "上位机发出的字节无一帧可解析",
-                   note="链路可能被旁路干扰，或波特率不一致")
+    down_stats, down_frames = analyze_capture(from_mcu, upstream=False)
+    up_stats, up_frames = analyze_capture(to_mcu, upstream=True)
+    errors = []
+    for label, stats, frames in (("下行", down_stats, down_frames),
+                                 ("上行", up_stats, up_frames)):
+        ratio = stats.bcc_errors / stats.frames if stats.frames else 0.0
+        result.add(f"{label}有效帧数", str(len(frames)), note=_type_breakdown(frames))
+        result.add(f"{label} bcc 错误", str(stats.bcc_errors),
+                   note=f"{ratio:.2%}，候选 {stats.frames}，未知类型 {stats.unknown_types}，"
+                        f"长度错误 {stats.length_errors}，截断 {stats.truncated_frames}，"
+                        f"丢弃字节 {stats.dropped_bytes}")
+        if ratio > BCC_ERROR_LIMIT:
+            errors.append(f"{label} bcc 校验错误率 {ratio:.2%}，超过 {BCC_ERROR_LIMIT:.0%}")
 
     # ---- 电压帧专项 ----
     # 2026-11-06 实车确认：下位机会主动低频上报 Voltage_RESPONSE，
@@ -249,30 +173,19 @@ def run(ctx) -> CheckResult:
     if volts:
         result.add("电压回传", f"{min(volts):.2f}~{max(volts):.2f}", "V",
                    note=f"{len(volts)} 帧，下位机主动上报、间隔不规律")
-    elif "Voltage_RESPONSE" in up_stats.by_type:
+    elif any(frame.name == "Voltage_RESPONSE" for frame in up_frames):
         result.add("电压诊断", "已发查询但本窗口内无回传",
                    note="加长采集窗口，或检查下位机固件")
     else:
         result.add("电压诊断", "本窗口内未捕到电压帧",
                    note="实测下位机会主动低频上报；窗口太短会漏采，不等于不回传")
 
-    if ratio > BCC_ERROR_LIMIT:
+    if errors or not down_frames or not up_frames:
         result.status = Status.FAIL
-        result.summary = f"bcc 校验错误率 {ratio:.2%}，超过 {BCC_ERROR_LIMIT:.0%}"
-        result.detail = (
-            "高错误率通常意味着：波特率不匹配、线路干扰、\n"
-            "或帧长公式与固件不一致（见 core/protocol.py 的 LEN_TO_TOTAL）。"
-        )
+        direction = ("仅下行有有效帧" if down_frames else
+                     "仅上行有有效帧" if up_frames else "双向均无有效帧")
+        result.summary = "；".join(errors) if errors else direction
         return result
 
-    if down_stats.length_errors:
-        result.add("长度错误帧", str(down_stats.length_errors),
-                   note="已丢弃并重新同步")
-
-    known = {k: v for k, v in down_stats.by_type.items()
-             if not k.startswith("UNKNOWN_")}
-    result.summary = (f"链路正常，下行 {total} 帧 / {len(known)} 种类型"
-                      f"，bcc 错误 {bad}")
-    if not to_mcu or up_stats.frames == 0:
-        result.summary += "；上行无可解析帧"
+    result.summary = f"链路正常，上行 {len(up_frames)} 帧，下行 {len(down_frames)} 帧"
     return result

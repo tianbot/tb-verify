@@ -487,7 +487,7 @@ def start_voltage_tap(remote: Remote, profile: Profile,
 def start_launch(remote: Remote, profile: Profile, extra_args: str = "",
                  log_path: str = "/tmp/tt_launch.log",
                  package: Optional[str] = None,
-                 launch_file: Optional[str] = None) -> str:
+                 launch_file: Optional[str] = None, tap_dir: str = "") -> str:
     """后台启动产品的 roslaunch，返回它的日志路径。
 
     这里踩过两个坑，均已在实车验证：
@@ -506,8 +506,8 @@ def start_launch(remote: Remote, profile: Profile, extra_args: str = "",
         f"cd ~ && setsid nohup roslaunch {package} {launch_file} {extra_args} "
         f"> {log_path} 2>&1 < /dev/null &"
     )
-    cmd = ros(f"( {launcher} ) > /dev/null 2>&1 < /dev/null; echo launched",
-              profile)
+    cmd = (profile.ros_env_prefix(tap_dir=tap_dir)
+           + f"( {launcher} ) > /dev/null 2>&1 < /dev/null; echo launched")
 
     try:
         remote.run(cmd, timeout=25, record=False)

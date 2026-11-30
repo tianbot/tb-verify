@@ -13,11 +13,10 @@ import base64
 import struct
 from types import SimpleNamespace
 
-import pytest
-
 from checks import protocol as check
 from core.profile import TapConfig
 from core.protocol import build_frame
+from core.tap import TapSession
 from core.verdict import Status
 
 VOLTAGE = 0xC001
@@ -26,18 +25,14 @@ ODOM = 0x8000
 
 
 class _Resp:
-    def __init__(self, stdout: str = ""):
+    def __init__(self, stdout: str = "", ok=True):
         self.stdout = stdout
         self.stderr = ""
-        self.ok = True
+        self.ok = ok
 
 
 class _TapRemote:
-    """把 tap 日志文件当作 base64 回给 _fetch 的假远端。
-
-    `_fetch` 先发 `test -s <path>` 判断文件在不在，再取内容，
-    所以夹具要同时模拟这两步，否则会被当成「传输失败」。
-    """
+    """模拟经过会话守卫的 SSH 取数。"""
 
     host = "127.0.0.1"
     user = "test"
@@ -60,21 +55,12 @@ class _TapRemote:
     def run(self, cmd, timeout=30, record=True):
         self.commands.append(cmd)
         if self.unreachable:
-            return _Resp("")
+            return _Resp("", ok=False)
         name = self._target(cmd)
         if name is None:
             return _Resp("missing")
-        # _fetch 现在用一条合并命令同时判断存在与空
-        if "-e " in cmd and "nonempty" in cmd:
-            if name in self.files:
-                return _Resp("nonempty" if self.files[name] else "empty")
-            return _Resp("empty" if name in self.present_empty else "missing")
-        if cmd.startswith("test -s"):
-            return _Resp("yes" if self.files.get(name) else "no")
-        if cmd.startswith("test -e"):
-            return _Resp("yes")
         data = self.files.get(name, b"")
-        return _Resp(base64.b64encode(data).decode())
+        return _Resp(base64.b64encode(data).decode() if data else "empty")
 
     def close(self):
         pass
@@ -89,7 +75,7 @@ class _Ctx:
 
     def __init__(self, files, enabled=True, log_dir="/tmp/tap", **kwargs):
         self.remote = _TapRemote(files, **kwargs)
-        self.tap_dir = log_dir
+        self.tap_session = TapSession(log_dir + "/tb-verify-test", "test")
         self.profile = SimpleNamespace(
             ros=SimpleNamespace(
                 tap=TapConfig(enabled=enabled, log_dir=log_dir)
@@ -125,10 +111,15 @@ def _measure(result, name):
 # 采集未启用
 # ---------------------------------------------------------------------------
 
-def test_no_tap_log_gives_skip():
-    result = _run({})
+def test_attach_never_reads_an_unverified_capture():
+    ctx = _Ctx({"from_mcu.raw": _odom(), "to_mcu.raw": build_frame(0)})
+    ctx.tap_session = None
+    ctx.owns_bringup = False
+    result = check.run(ctx)
     assert result.status is Status.SKIP
-    assert result.number == 12   # 2026-11-13 重新编号（ADR-0009）
+    assert result.number == 12
+    assert "没有经过验证" in result.summary
+    assert ctx.remote.commands == []
 
 
 # ---------------------------------------------------------------------------
@@ -137,20 +128,20 @@ def test_no_tap_log_gives_skip():
 
 def test_healthy_link_passes_and_reports_voltage():
     down = _odom() + _imu() + _voltage(11.71) + _voltage(11.68)
-    result = _run({"from_mcu.raw": down})
+    result = _run({"from_mcu.raw": down, "to_mcu.raw": build_frame(0)})
 
     assert result.status is Status.PASS
-    assert "bcc 错误 0" in result.summary
+    assert _measure(result, "下行 bcc 错误").value == "0"
     volts = _measure(result, "电压回传")
     assert volts.value == "11.68~11.71"
     assert volts.unit == "V"
     # 报告帧数与类型数，便于判断「有没有在发」
-    assert "下行帧数" in _names(result)
+    assert "下行有效帧数" in _names(result)
 
 
 def test_link_without_voltage_frames_still_passes():
     """没捕到电压帧不影响链路判定 —— 链路是活的。"""
-    result = _run({"from_mcu.raw": _odom() + _imu()})
+    result = _run({"from_mcu.raw": _odom() + _imu(), "to_mcu.raw": build_frame(0)})
     assert result.status is Status.PASS
 
 
@@ -172,7 +163,7 @@ def test_missing_voltage_without_query_does_not_claim_request_response():
 
 def test_missing_voltage_with_query_reports_no_response():
     """上位机确实发过电压查询，才能判「下位机没响应」。"""
-    up = _voltage(0.0)  # 同样用 0xC001 作为查询类型
+    up = build_frame(VOLTAGE)
     result = _run({"from_mcu.raw": _odom(), "to_mcu.raw": up})
 
     diag = _measure(result, "电压诊断")
@@ -196,9 +187,9 @@ def test_bad_bcc_ratio_fails():
 
 def test_undecodable_downlink_fails():
     """有字节但一帧都解析不出 —— 是格式/波特率问题，不是「没数据」。"""
-    result = _run({"from_mcu.raw": b"\x00" * 256})
+    result = _run({"from_mcu.raw": b"\x00" * 256, "to_mcu.raw": build_frame(0)})
     assert result.status is Status.FAIL
-    assert "无任何可解析回传帧" in result.summary
+    assert "仅上行有有效帧" in result.summary
 
 
 def test_mixed_errors_under_limit_still_pass():
@@ -206,10 +197,29 @@ def test_mixed_errors_under_limit_still_pass():
     down = _odom() * 200
     bad = bytearray(_odom())
     bad[-1] ^= 0xFF
-    result = _run({"from_mcu.raw": down + bytes(bad)})
+    result = _run({"from_mcu.raw": down + bytes(bad), "to_mcu.raw": build_frame(0)})
 
     assert result.status is Status.PASS
-    assert _measure(result, "bcc 错误").value == "1"
+    assert _measure(result, "下行 bcc 错误").value == "1"
+
+
+def test_corrupted_voltage_is_diagnostic_only_even_below_bcc_limit():
+    sample = _voltage(11.7)
+    corrupted = sample[:-1] + bytes([sample[-1] ^ 0xFF])
+    result = _run({"from_mcu.raw": _odom() * 100 + corrupted,
+                   "to_mcu.raw": build_frame(0)})
+    assert result.status is Status.PASS
+    assert "电压回传" not in _names(result)
+    assert _measure(result, "下行 bcc 错误").value == "1"
+
+
+def test_bad_uplink_and_unknown_downlink_cannot_support_pass():
+    heartbeat = build_frame(0)
+    corrupted = heartbeat[:-1] + b"\xff"
+    uplink_bad = _run({"from_mcu.raw": _odom(), "to_mcu.raw": heartbeat + corrupted})
+    unknown_down = _run({"from_mcu.raw": build_frame(0xC123), "to_mcu.raw": heartbeat})
+    assert uplink_bad.status is Status.FAIL and "上行 bcc" in uplink_bad.summary
+    assert unknown_down.status is Status.FAIL and "仅上行" in unknown_down.summary
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +268,7 @@ def test_log_dir_comes_from_profile_not_hardcoded():
     ctx = _Ctx({"from_mcu.raw": _odom()}, log_dir="/var/tmp/custom_tap")
     check.run(ctx)
 
-    probes = [c for c in ctx.remote.commands if "-e " in c and "nonempty" in c]
+    probes = [c for c in ctx.remote.commands if "head -c" in c]
     assert probes, "没发出取数探测"
     assert all("/var/tmp/custom_tap" in c for c in probes), probes
     assert not any("/tmp/tap" in c for c in probes), probes
@@ -274,7 +284,7 @@ def test_log_path_is_shell_quoted():
     ctx = _Ctx({"from_mcu.raw": _odom()}, log_dir="/tmp/my tap")
     check.run(ctx)
 
-    probes = [c for c in ctx.remote.commands if "-e " in c and "nonempty" in c]
+    probes = [c for c in ctx.remote.commands if "head -c" in c]
     assert probes, "没发出取数探测"
     for cmd in probes:
         # 带空格的路径必须以单引号形式出现，否则会被 shell 拆开。
@@ -315,14 +325,14 @@ def test_downlink_only_flags_missing_uplink():
     """下行有帧、上行完全空白：链路活着，但底盘节点可能没接到 pty。"""
     result = _run({"from_mcu.raw": _odom() + _imu()})
 
-    assert result.status is Status.PASS
-    assert "上行告警" in _names(result)
-    assert "上行无可解析帧" in result.summary
+    assert result.status is Status.FAIL
+    assert _measure(result, "上行有效帧数").value == "0"
+    assert "仅下行有有效帧" in result.summary
 
 
 def test_both_directions_healthy_has_no_uplink_warning():
     result = _run({"from_mcu.raw": _odom() + _imu(),
-                   "to_mcu.raw": _odom()})
+                   "to_mcu.raw": build_frame(0)})
 
     assert result.status is Status.PASS
     assert "上行告警" not in _names(result)
@@ -336,7 +346,7 @@ def test_both_directions_healthy_has_no_uplink_warning():
 def test_type_breakdown_is_compact_not_raw_dict():
     """类型分布要拼成短文本，不能把整个 dict 塑进 note。"""
     result = _run({"from_mcu.raw": _odom() + _imu() + _voltage(11.7)})
-    note = _measure(result, "下行帧数").note
+    note = _measure(result, "下行有效帧数").note
 
     assert "{" not in note and "'" not in note
     assert "ODOM_RESPONSE×" in note

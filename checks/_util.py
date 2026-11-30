@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from core.paths import resource_path
 from core.remote import ros
+from core.ssh import shquote
 
 
 def parse_float(text: str) -> Optional[float]:
@@ -126,16 +127,21 @@ def run_probe(ctx, probe_name: str, *args: str, timeout: int = 90,
     """
     source = resource_path(f"probes/{probe_name}.py").read_text(encoding="utf-8")
     encoded = base64.b64encode(source.encode("utf-8")).decode("ascii")
-    arg_text = " ".join(args)
+    arg_text = " ".join(shquote(str(arg)) for arg in args)
     cmd = (
-        f"echo {encoded} | base64 -d > /tmp/_tt_probe.py && "
-        f"python3 /tmp/_tt_probe.py {arg_text} 2>&1; "
-        f"rc=$?; rm -f /tmp/_tt_probe.py; exit $rc"
+        'probe_file=$(mktemp /tmp/tb-verify-probe.XXXXXXXX) || exit $?; '
+        'trap \'rm -f -- "$probe_file"\' EXIT; '
+        f'printf %s {encoded} | base64 -d > "$probe_file" && '
+        f'python3 "$probe_file" {arg_text} 2>&1'
     )
     if needs_ros:
         cmd = ros(cmd, ctx.profile)
     result = ctx.remote.run(cmd, timeout=timeout)
-    return _extract_json(result.stdout)
+    data = _extract_json(result.stdout)
+    if not result.ok and (data is None or data.get("ok") is not False):
+        return {"ok": False, "reason": "probe_failed",
+                "detail": f"exit {result.exit_code}: {result.stderr[-300:]}"}
+    return data
 
 
 def _extract_json(text: str) -> Optional[dict]:
@@ -144,7 +150,9 @@ def _extract_json(text: str) -> Optional[dict]:
         stripped = line.strip()
         if stripped.startswith("RESULT "):
             try:
-                return json.loads(stripped[len("RESULT "):])
+                parsed = json.loads(stripped[len("RESULT "):])
+                if isinstance(parsed, dict):
+                    return parsed
             except json.JSONDecodeError:
                 continue
     return None

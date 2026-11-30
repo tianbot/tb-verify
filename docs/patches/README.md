@@ -112,7 +112,10 @@ options.c_cflag |= IXON | IXOFF | IXANY;              // 应在 c_iflag
 <dir>/from_mcu.raw    下位机 → 上位机
 ```
 
-用 `O_TRUNC` 打开：一次 bringup 就是一次采集。
+内嵌驱动用 `O_TRUNC` 打开录音文件。tb-verify 自动启动 bringup 时，在
+`ros.tap.log_dir` 内为每轮检测分配一个私有子目录并传给驱动。接入已有
+bringup 的 attach 模式缺少已验证的采集会话，第 12 项会标记为未验证。
+手动运行 `tools/tap_probe.py` 前请停止已有 bringup，工具会另外创建私有子目录。
 
 ## 应用
 

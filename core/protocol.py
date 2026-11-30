@@ -144,9 +144,18 @@ class Frame:
 
     def voltage(self) -> Optional[float]:
         """电压帧专用取值。非电压帧或结构不符返回 None。"""
-        if self.name != "Voltage_RESPONSE" or len(self.payload) != 4:
+        if not self.bcc_ok or self.name != "Voltage_RESPONSE" or len(self.payload) != 4:
             return None
         return struct.unpack("<f", self.payload)[0]
+
+    def valid_payload(self, *, upstream: bool) -> bool:
+        if not self.bcc_ok or self.pack_type not in PACK_TYPES:
+            return False
+        if self.name == "Voltage_RESPONSE" and upstream:
+            return not self.payload
+        if self.name in _FLOAT_COUNTS or self.name == "SET_ROVER_MOTION_MODE":
+            return self.decode() is not None
+        return True
 
 
 @dataclass
@@ -164,6 +173,7 @@ class ParseStats:
     bcc_ok: int = 0
     bcc_errors: int = 0
     length_errors: int = 0
+    truncated_frames: int = 0
     unknown_types: int = 0
     bytes_in: int = 0
     dropped_bytes: int = 0     # 帧同步时丢弃的无效字节数
@@ -185,6 +195,7 @@ class ParseStats:
             "bcc_ok": self.bcc_ok,
             "bcc_errors": self.bcc_errors,
             "length_errors": self.length_errors,
+            "truncated_frames": self.truncated_frames,
             "unknown_types": self.unknown_types,
             "bytes_in": self.bytes_in,
             "dropped_bytes": self.dropped_bytes,
@@ -210,9 +221,15 @@ class FrameParser:
     def feed(self, chunk: bytes) -> List[Frame]:
         self.stats.bytes_in += len(chunk)
         self._buf.extend(chunk)
+        return self._drain()
+
+    def finish(self) -> List[Frame]:
+        return self._drain(eof=True)
+
+    def _drain(self, eof: bool = False) -> List[Frame]:
         out: List[Frame] = []
         while True:
-            frame = self._next()
+            frame = self._next(eof)
             if frame is None:
                 break
             out.append(frame)
@@ -220,7 +237,7 @@ class FrameParser:
         # 单个不完整帧已被 LEN_MAX 约束在 4101 字节内。
         return out
 
-    def _next(self) -> Optional[Frame]:
+    def _next(self, eof: bool) -> Optional[Frame]:
         """取出下一帧。返回 None 只表示「数据还不够」，不代表解析失败。
 
         关键点：丢弃伪包头之后必须**继续尝试**，不能直接返回 None。
@@ -233,18 +250,25 @@ class FrameParser:
             start = buf.find(HEAD)
             if start < 0:
                 # 只剩半个包头（单个 0x55）时留着，其余全丢
-                keep = 1 if buf.endswith(bytes((HEAD_LO,))) else 0
+                keep = 1 if not eof and buf.endswith(bytes((HEAD_LO,))) else 0
                 dropped = len(buf) - keep
                 if dropped:
                     self.stats.dropped_bytes += dropped
+                    self._consumed += dropped
                     del buf[:dropped]
                 return None
             if start > 0:
                 self.stats.dropped_bytes += start
+                self._consumed += start
                 del buf[:start]
 
             # 2. 头部够不够
             if len(buf) < HEADER_LEN:
+                if eof:
+                    self.stats.truncated_frames += 1
+                    self.stats.dropped_bytes += len(buf)
+                    self._consumed += len(buf)
+                    buf.clear()
                 return None
 
             total_len_le = int.from_bytes(buf[2:4], "little")
@@ -255,12 +279,19 @@ class FrameParser:
             if total_len_le < LEN_MIN or total_len_le > LEN_MAX:
                 self.stats.length_errors += 1
                 self.stats.dropped_bytes += 1
+                self._consumed += 1
                 del buf[:1]
                 continue
 
             total = LEN_TO_TOTAL + total_len_le
             if len(buf) < total:
-                return None   # 半帧，等更多数据
+                if not eof:
+                    return None
+                self.stats.truncated_frames += 1
+                self.stats.dropped_bytes += 1
+                self._consumed += 1
+                del buf[:1]
+                continue
 
             raw = bytes(buf[:total])
             payload_len = total_len_le - LEN_MIN
@@ -276,8 +307,10 @@ class FrameParser:
                 raw=raw,
                 offset=self._consumed,
             )
-            self._consumed += total
-            del buf[:total]
+            consumed = total if frame.bcc_ok else 1
+            self._consumed += consumed
+            self.stats.dropped_bytes += int(not frame.bcc_ok)
+            del buf[:consumed]
             self.stats.record(frame)
             return frame
 
@@ -292,6 +325,17 @@ def iter_frames(data: bytes, stats: Optional[ParseStats] = None) -> Iterator[Fra
     parser = FrameParser(stats)
     for frame in parser.feed(data):
         yield frame
+    yield from parser.finish()
+
+
+BCC_ERROR_LIMIT = 0.01
+
+
+def analyze_capture(data: bytes, *, upstream: bool):
+    stats = ParseStats()
+    valid = [frame for frame in iter_frames(data, stats)
+             if frame.valid_payload(upstream=upstream)]
+    return stats, valid
 
 
 def build_frame(pack_type: int, payload: bytes = b"") -> bytes:

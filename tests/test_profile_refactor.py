@@ -444,12 +444,14 @@ class TestTapEnvInjection:
         from core.profile import load
         prof = load("tianracer_t110_rdk")
         tap = prof.ros.tap
-        prefix = prof.ros_env_prefix()
+        directory = "/tmp/private session"
+        prefix = prof.ros_env_prefix(tap_dir=directory)
         if tap.enabled:
             assert f"export {tap.dir_env}=" in prefix, (
                 f"tap 已启用但没注入 {tap.dir_env}，车端不会录音"
             )
-            assert tap.log_dir in prefix
+            assert f"'{directory}'" in prefix
+            assert f"unset {tap.dir_env}" in prof.ros_env_prefix()
 
     def test_disabled_tap_injects_nothing(self):
         """关闭时不能注入 —— 否则车端会一直写文件。"""
@@ -461,7 +463,7 @@ class TestTapEnvInjection:
         old = prof.ros.tap
         prof.ros.tap = dataclasses.replace(old, enabled=False)
         try:
-            assert "TIANBOT_TAP_DIR" not in prof.ros_env_prefix()
+            assert "unset TIANBOT_TAP_DIR" in prof.ros_env_prefix(tap_dir="/tmp/example")
         finally:
             prof.ros.tap = old
 

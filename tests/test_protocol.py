@@ -11,6 +11,35 @@ import struct
 
 import pytest
 
+
+def test_bad_length_resync_retains_following_checksum_valid_frame():
+    good = build_frame(0xC001, b"\x00\x00\x80\x3f")
+    corrupt = b"\x55\xaa" + (len(good) + 2).to_bytes(2, "little") + b"\x01\x00"
+    stats = ParseStats()
+    frames = list(iter_frames(corrupt + good + b"\xff", stats))
+    assert [frame.raw for frame in frames if frame.bcc_ok] == [good]
+    assert stats.bcc_errors == 1
+    assert frames[-1].offset == len(corrupt)
+
+
+def test_eof_recovers_frame_after_truncated_candidate_across_chunks():
+    good = build_frame(0x8002)
+    corrupt = b"\x55\xaa\xff\x00\x01\x00"
+    parser = FrameParser()
+    assert parser.feed(corrupt + good[:3]) == []
+    assert parser.feed(good[3:]) == []
+    assert [frame.raw for frame in parser.finish() if frame.bcc_ok] == [good]
+    assert parser.stats.truncated_frames == 1
+    assert parser.pending == 0
+
+
+def test_complete_frame_with_embedded_header_owns_its_payload():
+    inside = build_frame(0x8002)
+    outer = build_frame(0xC000, inside + b"suffix")
+    parser = FrameParser()
+    assert parser.feed(outer[:-2]) == []
+    assert [frame.raw for frame in parser.feed(outer[-2:])] == [outer]
+
 from core.protocol import (
     HEAD,
     HEADER_LEN,

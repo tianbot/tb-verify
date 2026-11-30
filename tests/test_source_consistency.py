@@ -38,10 +38,11 @@ HEAD_B = "b" * 40
 
 
 class _Result:
-    def __init__(self, stdout="", ok=True):
+    def __init__(self, stdout="", ok=True, exit_code=None):
         self.stdout = stdout
         self.stderr = ""
         self.ok = ok
+        self.exit_code = (0 if ok else -1) if exit_code is None else exit_code
 
 
 class _ScriptedRemote:
@@ -112,6 +113,28 @@ def _run(table, local=_LOCAL_OK, repos=("tianracer",), workspace="~/ws",
 def _rows(result):
     """把 measurements 摊平成 {名称: 值} 便于断言。"""
     return {m.name: m.value for m in result.measurements}
+
+
+def test_failed_commit_listing_cannot_claim_equivalence():
+    remote = _ScriptedRemote([
+        (f"{HEAD_B}..{HEAD_A}", _Result(HEAD_A, ok=False, exit_code=128)),
+        (f"{HEAD_A}..{HEAD_B}", _Result(HEAD_B)),
+    ])
+    allowed = {"local_commits": {HEAD_A}, "remote_commits": {HEAD_B}}
+    assert source_check._check_known_divergence(
+        remote, "~/ws", HEAD_A, HEAD_B, source_check._DIVERGED, allowed) is None
+
+
+def test_successful_commit_lists_verify_legacy_prefixes_against_full_ids():
+    remote = _ScriptedRemote([
+        (f"{HEAD_B}..{HEAD_A}", _Result(HEAD_A)),
+        (f"{HEAD_A}..{HEAD_B}", _Result(HEAD_B)),
+        ("aaaaaaa^{commit}", _Result(HEAD_A)),
+        ("bbbbbbb^{commit}", _Result(HEAD_B)),
+    ])
+    allowed = {"local_commits": {HEAD_A[:7]}, "remote_commits": {HEAD_B[:7]}}
+    assert source_check._check_known_divergence(
+        remote, "~/ws", HEAD_A, HEAD_B, source_check._DIVERGED, allowed)
 
 
 class TestRemoteComparison:
@@ -582,7 +605,7 @@ class TestRemoteName:
     def test_missing_remote_is_reported_as_missing(self):
         res, _ = _run([
             ("git remote get-url",
-             _Result("error: No such remote 'origin'\nRC=2\n", ok=False)),
+             _Result("error: No such remote 'origin'\n", ok=False, exit_code=2)),
         ])
         assert res.status is Status.WARN
         assert "没有名为" in res.summary or "remote" in res.summary
@@ -590,7 +613,7 @@ class TestRemoteName:
     def test_missing_remote_does_not_query_ls_remote(self):
         _, remote = _run([
             ("git remote get-url",
-             _Result("error: No such remote 'origin'\nRC=2\n", ok=False)),
+             _Result("error: No such remote 'origin'\n", ok=False, exit_code=2)),
         ])
         assert not any("ls-remote" in c for c in remote.commands)
 

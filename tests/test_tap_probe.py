@@ -70,3 +70,19 @@ def test_non_dict_payload_is_skipped(probe):
 
 def test_missing_keys_default_to_zero(probe):
     assert probe._last_stats_progress('TAP_STATS {"to_mcu": 3}\n') == (3, 0)
+
+
+def test_watchdog_expires_without_first_heartbeat(probe):
+    with pytest.raises(probe.SSHError, match="从未收到"):
+        probe._watchdog("TAP_READY /dev/pts/1\n", 12, None, 0)
+
+
+@pytest.mark.parametrize("out", [
+    'TAP_STATS {"to_mcu": 3, "from_mcu": 2, "pending_dropped": 1}\n',
+    'TAP_STATS {"to_mcu": 3, "from_mcu": 2, "log_dropped": 1}\n',
+    "TAP_ERROR serial_write_failed\n",
+    "TAP_EXIT 5\n",
+])
+def test_watchdog_aborts_on_bridge_failures(probe, out):
+    with pytest.raises(probe.SSHError):
+        probe._watchdog(out, 1, None, 0)

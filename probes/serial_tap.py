@@ -72,9 +72,12 @@ import errno
 import json
 import os
 import pty
+import queue
 import select
 import signal
+import stat
 import sys
+import threading
 import time
 import tty
 
@@ -93,6 +96,7 @@ SELECT_TIMEOUT = 0.2
 PTY_RETRY_INTERVAL = 0.2
 # from_mcu 积压上限。底盘节点不读 pty 时不能把内存涨爆。
 MAX_PENDING_BYTES = 1024 * 1024
+MAX_LOG_QUEUE = 256
 # 关键消息（READY/LOG/ERROR/EXIT）在管道拥塞时的最长重试时间。
 EMIT_RETRY_SEC = 1.0
 
@@ -119,13 +123,13 @@ def emit(tag: str, payload: str) -> bool:
     """
     line = f"{tag} {payload}\n".encode("utf-8", "replace")
     critical = tag in CRITICAL_TAGS
-    deadline = time.time() + EMIT_RETRY_SEC
+    deadline = time.monotonic() + EMIT_RETRY_SEC
     while True:
         try:
             os.write(STDOUT_FD, line)
             return True
         except BlockingIOError:
-            if not critical or time.time() > deadline:
+            if not critical or time.monotonic() > deadline:
                 return False
             time.sleep(0.005)
         except OSError:
@@ -149,6 +153,11 @@ class Tap:
         self.log_from_mcu = None
         self.written_to_mcu = 0
         self.written_from_mcu = 0
+        self.log_queue = queue.Queue(MAX_LOG_QUEUE)
+        self.log_done = threading.Event()
+        self.log_thread = None
+        self.log_error = None
+        self.log_dropped = 0
 
         # 转发计数：用于判断「到底有没有数据流过」
         self.count_to_mcu = 0
@@ -166,7 +175,7 @@ class Tap:
     # -- 生命周期 ---------------------------------------------------------
 
     def setup(self) -> None:
-        os.makedirs(self.out_dir, exist_ok=True)
+        os.makedirs(self.out_dir, mode=0o700, exist_ok=True)
 
         # 1. 真实串口
         self.ser = serial.Serial(
@@ -177,6 +186,7 @@ class Tap:
             stopbits=serial.STOPBITS_ONE,
             timeout=0.05,
             write_timeout=0.5,
+            exclusive=True,
         )
         self.ser.reset_input_buffer()
 
@@ -195,9 +205,6 @@ class Tap:
         os.set_blocking(self.master_fd, False)
 
         # 3. 日志
-        self.log_to_mcu = open(os.path.join(self.out_dir, "to_mcu.raw"), "wb")
-        self.log_from_mcu = open(os.path.join(self.out_dir, "from_mcu.raw"), "wb")
-
         meta = {
             "port": self.port,
             "baud": self.baud,
@@ -205,9 +212,19 @@ class Tap:
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "max_log_bytes": self.max_log_bytes,
         }
-        with open(os.path.join(self.out_dir, "meta.json"), "w",
-                  encoding="utf-8") as fh:
-            json.dump(meta, fh, ensure_ascii=False, indent=2)
+        dir_fd = os.open(self.out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mode = os.fstat(dir_fd)
+            if mode.st_uid != os.geteuid() or stat.S_IMODE(mode.st_mode) != 0o700:
+                raise ValueError("capture directory must be owned by this user and mode 0700")
+            self.log_to_mcu = os.fdopen(self._new_file(dir_fd, "to_mcu.raw"), "wb")
+            self.log_from_mcu = os.fdopen(self._new_file(dir_fd, "from_mcu.raw"), "wb")
+            with os.fdopen(self._new_file(dir_fd, "meta.json"), "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, ensure_ascii=False, indent=2)
+        finally:
+            os.close(dir_fd)
+        self.log_thread = threading.Thread(target=self._write_logs, daemon=True)
+        self.log_thread.start()
 
         emit("TAP_LOG", self.out_dir)
         emit("TAP_READY", pty_path)
@@ -220,6 +237,11 @@ class Tap:
         # 关闭后 /dev/pts/N 路径仍然存在，底盘节点照样能 open。
         os.close(self.slave_fd)
         self.slave_fd = -1
+
+    @staticmethod
+    def _new_file(dir_fd, name):
+        return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                       0o600, dir_fd=dir_fd)
 
     def teardown(self) -> None:
         for fd in (self.master_fd, self.slave_fd):
@@ -234,12 +256,34 @@ class Tap:
                 self.ser.close()
             except Exception:
                 pass
-        for fh in (self.log_to_mcu, self.log_from_mcu):
-            if fh:
+        if self.log_thread:
+            self.log_done.set()
+            self.log_thread.join(timeout=2)
+            if self.log_thread.is_alive():
+                self.log_error = "log_writer_timeout"
+        else:
+            self._close_logs()
+
+    def _close_logs(self):
+        for destination in (self.log_to_mcu, self.log_from_mcu):
+            if destination:
                 try:
-                    fh.close()
-                except Exception:
-                    pass
+                    destination.close()
+                except OSError as exc:
+                    self.log_error = f"log_close_failed:{exc}"
+
+    def _write_logs(self):
+        try:
+            while not self.log_done.is_set() or not self.log_queue.empty():
+                try:
+                    destination, data = self.log_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                destination.write(data)
+        except OSError as exc:
+            self.log_error = f"log_write_failed:{exc}"
+        finally:
+            self._close_logs()
 
     def stop(self, *_args) -> None:
         self.running = False
@@ -248,25 +292,17 @@ class Tap:
 
     def _record(self, fh, data: bytes, counter_attr: str) -> None:
         """写日志，超上限自动停。转发不受影响。"""
-        if fh is None:
+        if fh is None or self.log_error:
             return
         used = getattr(self, counter_attr)
-        if used + len(data) > self.max_log_bytes:
-            # 只写还装得下的部分，然后关掉这个方向的记录
-            room = max(0, self.max_log_bytes - used)
-            if room:
-                fh.write(data[:room])
-                fh.flush()
-                setattr(self, counter_attr, used + room)
-            if counter_attr == "written_to_mcu":
-                self.log_to_mcu = None
-            else:
-                self.log_from_mcu = None
-            emit("TAP_ERROR", f"log_limit_reached:{counter_attr}")
-            return
-        fh.write(data)
-        fh.flush()
-        setattr(self, counter_attr, used + len(data))
+        chunk = data[:max(0, self.max_log_bytes - used)]
+        try:
+            if chunk:
+                self.log_queue.put_nowait((fh, chunk))
+        except queue.Full:
+            chunk = b""
+        setattr(self, counter_attr, used + len(chunk))
+        self.log_dropped += len(data) - len(chunk)
 
     def _to_mcu(self) -> None:
         """底盘节点 → 真实串口（下发指令方向）。"""
@@ -284,14 +320,16 @@ class Tap:
         if not self.slave_connected:
             # 第一次读到数据，说明底盘节点已经连上 pty。
             self.slave_connected = True
-        self.count_to_mcu += len(data)
-        self._record(self.log_to_mcu, data, "written_to_mcu")
         # 写不出去就是真故障：底盘节点以为指令发了，实际没到 MCU。
         # 若这条指令是「停车」，继续循环等于让车带着旧指令跑。
         try:
-            self.ser.write(data)
+            written = self.ser.write(data)
         except Exception as exc:
             raise TapFatal(f"serial_write_failed:{exc}", 5) from exc
+        self.count_to_mcu += written
+        self._record(self.log_to_mcu, data[:written], "written_to_mcu")
+        if written != len(data):
+            raise TapFatal("serial_short_write", 5)
 
     def _on_pty_eio(self) -> None:
         """master 读到 EIO：对端没有打开 / 已关闭。
@@ -302,7 +340,7 @@ class Tap:
         """
         if self.slave_connected:
             raise TapFatal("slave_closed", 6)
-        self.pty_retry_at = time.time() + PTY_RETRY_INTERVAL
+        self.pty_retry_at = time.monotonic() + PTY_RETRY_INTERVAL
 
     def _on_pty_hup(self) -> None:
         """poll 报 POLLHUP：当前没有 slave 打开。
@@ -318,7 +356,7 @@ class Tap:
         """
         if self.slave_connected:
             raise TapFatal("slave_closed", 6)
-        self.pty_retry_at = time.time() + PTY_RETRY_INTERVAL
+        self.pty_retry_at = time.monotonic() + PTY_RETRY_INTERVAL
 
     def _flush_pending(self) -> None:
         """把积压的 from_mcu 数据尽量写进 pty，能写多少算多少。"""
@@ -363,7 +401,7 @@ class Tap:
         self._flush_pending()
 
     def loop(self) -> int:
-        last_stats = time.time()
+        last_stats = time.monotonic()
         poller = select.poll()
         poller.register(self.ser.fileno(), select.POLLIN)
         master_watched = False
@@ -372,7 +410,7 @@ class Tap:
         out_watched = False
         base_mask = select.POLLIN | select.POLLHUP | select.POLLERR
         while self.running:
-            now = time.time()
+            now = time.monotonic()
             want_master = now >= self.pty_retry_at
             if want_master and not master_watched:
                 poller.register(self.master_fd, base_mask)
@@ -405,8 +443,13 @@ class Tap:
             hup = False
             for fd, ev in events:
                 if fd == self.ser.fileno():
-                    self._from_mcu()
+                    if ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                        raise TapFatal(f"serial_poll_failure:{ev}", 5)
+                    if ev & select.POLLIN:
+                        self._from_mcu()
                 elif fd == self.master_fd:
+                    if ev & (select.POLLERR | select.POLLNVAL):
+                        raise TapFatal(f"pty_poll_failure:{ev}", 6)
                     if ev & (select.POLLHUP | select.POLLERR):
                         hup = True
                     if ev & select.POLLIN:
@@ -424,13 +467,15 @@ class Tap:
                     self.slave_connected = True
                     self._flush_pending()
 
-            now = time.time()
+            now = time.monotonic()
             if now - last_stats >= STATS_INTERVAL:
                 last_stats = now
                 emit("TAP_STATS", json.dumps({
                     "to_mcu": self.count_to_mcu,
                     "from_mcu": self.count_from_mcu,
                     "pending_dropped": self.pending_dropped,
+                    "log_dropped": self.log_dropped,
+                    "log_error": self.log_error,
                     "pending": len(self.pending_from_mcu),
                     "slave_connected": self.slave_connected,
                 }))
@@ -479,6 +524,10 @@ def main() -> int:
     finally:
         tap.teardown()
 
+    if tap.log_error or tap.log_dropped or tap.pending_dropped:
+        emit("TAP_ERROR", tap.log_error or
+             f"capture_loss:log={tap.log_dropped},pending={tap.pending_dropped}")
+        code = code or 7
     emit("TAP_EXIT", str(code))
     return code
 

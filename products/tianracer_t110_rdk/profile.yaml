@@ -87,7 +87,7 @@ ros:
   # 把原始协议帧落到 log_dir，第 20 项据此给出「没请求 / 没响应 / 解析错」
   # 这类 ROS 层看不到的诊断。
   #
-  # 不启用时：第 20 项判 SKIP，其余检测项行为与不带此功能时完全一致。
+  # 不启用时：第 12 项判 SKIP。
   #
   # 串口与波特率**不在这里写死** —— 复用 env_overrides 里的 BASE_PORT /
   # BASE_BAUDRATE，避免同一事实在两处维护、改一处忘另一处。
@@ -100,6 +100,7 @@ ros:
     enabled: true
     port_env: TIANRACER_BASE_PORT
     baudrate_env: TIANRACER_BASE_BAUDRATE
+    # 自动检测和手动桥接都会在此目录内创建各自的私有会话目录。
     log_dir: /tmp/tap
     max_log_mb: 32
 

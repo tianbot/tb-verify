@@ -240,6 +240,14 @@ class TestSpinJudgement:
         targets = [float(c[1][2]) for c in recorder.calls]
         assert targets[0] > 0 > targets[1]
 
+    def test_reversed_turn_disables_second_turn_and_heading_verification(self, monkeypatch):
+        statuses, verified, result, recorder = self._run(
+            monkeypatch, [_spin(-360.0), _spin(360.0)])
+        assert statuses == [Status.FAIL]
+        assert not verified
+        assert len(recorder.calls) == 1
+        assert any("安全停止" in measure.name for measure in result.measurements)
+
     def test_speed_clamped_to_safety_limit(self, monkeypatch):
         """配置里的速度只能被收紧，不能被放宽。"""
         baseline = {
@@ -288,8 +296,8 @@ class TestGroundRunsSpin:
         }
     }
 
-    def _motion(self):
-        return {"ok": True, "dist_m": 0.30, "dyaw_deg": 11.0,
+    def _motion(self, yaw=11.0):
+        return {"ok": True, "dist_m": 0.30, "dyaw_deg": yaw,
                 "avg_speed": 0.10, "duration": 3.0}
 
     def test_ground_segment_calls_spin_probe(self, monkeypatch):
@@ -297,7 +305,7 @@ class TestGroundRunsSpin:
 
         recorder = _ProbeRecorder([
             self._motion(), self._motion(),   # 落地·前进 / 落地·后退
-            self._motion(), self._motion(),   # 落地·左转 / 落地·右转
+            self._motion(), self._motion(-11.0),   # 落地·左转 / 落地·右转
             _spin(360.0), _spin(-360.0),
         ])
         monkeypatch.setattr(motion, "run_probe", recorder)
@@ -315,12 +323,26 @@ class TestGroundRunsSpin:
         )
         assert verified is True
 
+    def test_wrong_ground_turn_prevents_next_turn_and_spin(self, monkeypatch):
+        from checks import motion
+
+        recorder = _ProbeRecorder([self._motion(), self._motion(), self._motion(-11.0)])
+        monkeypatch.setattr(motion, "run_probe", recorder)
+        ctx = _FakeCtx(self.BASELINE, "full")
+        result = CheckResult(number=18, title="运动控制", status=Status.PASS)
+        statuses, verified = motion._run_ground(
+            ctx, self.BASELINE["motion"]["ground"], result, 0.5, 10.0,
+            self.BASELINE["motion"]["safety"], spin_cfg=self.BASELINE["motion"]["spin"])
+        assert len(recorder.calls) == 3
+        assert statuses[-1] is Status.FAIL
+        assert not verified
+
     def test_missing_spin_config_still_skips_not_crashes(self, monkeypatch):
         """老版本 baseline 没有 spin 段：退化为 SKIP，不能报错。"""
         from checks import motion
 
         recorder = _ProbeRecorder([
-            self._motion(), self._motion(), self._motion(), self._motion(),
+            self._motion(), self._motion(), self._motion(), self._motion(-11.0),
         ])
         monkeypatch.setattr(motion, "run_probe", recorder)
         ctx = _FakeCtx(self.BASELINE, "full")
@@ -757,10 +779,10 @@ class TestSpinUnitConsistency:
         rad = math.radians(688.4)
         assert abs(covered_deg(rad, 0.0) - 688.4) < 0.1
 
-    def test_negative_direction_uses_absolute(self):
+    def test_negative_direction_preserves_sign(self):
         """右转（负方向）也按绝对值比较，与 stop_at 的正数语义一致。"""
         covered_deg, math = self._load()
-        assert abs(covered_deg(-2 * math.pi, 0.0) - 360.0) < 0.01
+        assert abs(covered_deg(-2 * math.pi, 0.0) + 360.0) < 0.01
 
     def test_anomaly_threshold_is_reachable(self):
         """1.3 倍阈值（468°）必须能被达到，否则异常检测永不触发。

@@ -69,6 +69,7 @@ REMOTE_SPACE = "/tmp/_tt_space_probe.py"
 # 2026-11-10 按升序跑，第一个 0.10 rad 就要 5 米见方，撞了车。
 # 现在按降序：先跑占地最小的，且每一组跑前都用雷达验一次。
 DEFAULT_ANGLES = [0.35, 0.30, 0.25, 0.20, 0.15]
+SPACE_SAMPLES = 8
 
 # 环境前缀由产品配置生成，不在这里硬编码工作空间路径或车型变量 ——
 # 换车型、换工作空间时只改 profile.yaml 一处。
@@ -89,18 +90,26 @@ def build_source(product_id=None):
 def run_probe(remote, args, timeout, source=None, probe=PROBE,
               remote_path=REMOTE_PROBE):
     """把探针送到车上执行，解析它输出的 RESULT JSON。"""
-    src = open(probe, encoding="utf-8").read()
+    with open(probe, encoding="utf-8") as probe_file:
+        src = probe_file.read()
     encoded = base64.b64encode(src.encode("utf-8")).decode()
-    arg_text = " ".join(str(a) for a in args)
-    cmd = (f"echo {encoded} | base64 -d > {remote_path} && "
-           f"{source or SOURCE}python3 {remote_path} {arg_text} 2>&1; "
-           f"rc=$?; rm -f {remote_path}; exit $rc")
-    out = remote.run(cmd, timeout=timeout).stdout or ""
+    arg_text = " ".join(shquote(str(a)) for a in args)
+    cmd = (f"{source or SOURCE}"
+           f"probe_file=$(mktemp {shquote(remote_path + '.XXXXXXXX')}) || exit $?; "
+           'trap \'rm -f -- "$probe_file"\' EXIT; '
+           f'printf %s {encoded} | base64 -d > "$probe_file" && '
+           f'python3 "$probe_file" {arg_text} 2>&1')
+    result = remote.run(cmd, timeout=timeout)
+    out = result.stdout or ""
+    if not result.ok:
+        return {"ok": False, "reason": "probe_failed",
+                "detail": f"exit {result.exit_code}: {(result.stderr or out)[-300:]}"}
     for line in reversed(out.splitlines()):
         line = line.strip()
         if line.startswith("RESULT "):
             try:
-                return json.loads(line[len("RESULT "):])
+                value = json.loads(line[len("RESULT "):])
+                return value if isinstance(value, dict) else {"ok": False, "reason": "bad_json"}
             except json.JSONDecodeError:
                 return {"ok": False, "reason": "bad_json", "detail": line[:200]}
     return {"ok": False, "reason": "no_result", "detail": out[-300:]}
@@ -114,9 +123,18 @@ def check_space(remote, source, steer, speed, seconds, scan_topic):
     """
     return run_probe(
         remote,
-        [scan_topic, 8, f"{steer:.4f}", f"{speed:.4f}", f"{seconds:.1f}"],
-        timeout=60, source=source,
+        [scan_topic, SPACE_SAMPLES, steer, speed, seconds],
+        timeout=15, source=source,
         probe=SPACE_PROBE, remote_path=REMOTE_SPACE)
+
+
+def safe_space(space):
+    sweep = space.get("sweep")
+    frames = space.get("frames")
+    return (space.get("ok") is True and space.get("fresh") is True
+            and type(frames) is int and frames >= SPACE_SAMPLES
+            and isinstance(sweep, dict) and sweep.get("coverage") is True
+            and sweep.get("verdict") == "safe")
 
 
 def start_bringup(remote, source):
@@ -214,8 +232,6 @@ def main():
                     help="产品 id，默认取 default_profile_id()")
     ap.add_argument("--no-launch", action="store_true",
                     help="复用已在运行的 bringup")
-    ap.add_argument("--no-space-check", action="store_true",
-                    help="跳过雷达空间校验（危险，不建议）")
     ap.add_argument("--precheck", action="store_true",
                     help="只做雷达空间预检，不发任何运动指令")
     ap.add_argument("--scan-topic", default="/tianracer/scan")
@@ -257,13 +273,13 @@ def main():
                         continue
                     sw = space.get("sweep") or {}
                     ann = sw.get("annulus") or {}
-                    mark = "✅" if sw.get("verdict") == "safe" else "❌"
+                    mark = "✅" if safe_space(space) else "❌"
                     print(f"{angle:7.2f} {math.degrees(angle):7.2f} {side:>6} "
-                          f"{ann.get('inner_m')}~{ann.get('outer_m'):<8} "
-                          f"{ann.get('sweep_deg'):>6}° {mark} {sw.get('verdict'):>7} "
+                          f"{_dash(ann.get('inner_m'))}~{_dash(ann.get('outer_m')):<8} "
+                          f"{_dash(ann.get('sweep_deg')):>6}° {mark} {sw.get('verdict', 'unknown'):>7} "
                           f"{_dash(sw.get('conflict_m')):>7} {_dash(sw.get('margin_m')):>7}",
                           flush=True)
-                    if sw.get("verdict") == "safe":
+                    if safe_space(space):
                         ok_list.append(f"{angle}/{side}")
             print(f"\n安全可跑：{ok_list if ok_list else '无'}")
             print("（预检不移动车，可反复跑）")
@@ -278,25 +294,15 @@ def main():
                       flush=True)
 
                 # ---- 跑前空间校验：不靠人估计，问雷达 ----
-                if not args.no_space_check:
-                    space = check_space(remote, SOURCE, signed, args.speed,
-                                        args.seconds, args.scan_topic)
-                    if not space.get("ok"):
-                        print(f"    空间校验失败：{space.get('reason')} "
-                              f"{space.get('detail', '')}", flush=True)
-                        raise SystemExit(4)
-                    sweep = space.get("sweep") or {}
-                    ann = sweep.get("annulus") or {}
-                    print(f"    雷达：扫掠环 {ann.get('inner_m')}~{ann.get('outer_m')} m "
-                          f"{ann.get('sweep_deg')}°，判定 {sweep.get('verdict')} "
-                          f"(环内障碍 {sweep.get('conflict_m')} / 余量 {sweep.get('margin_m')} m)",
+                space = check_space(remote, SOURCE, signed, args.speed,
+                                    args.seconds, args.scan_topic)
+                if not safe_space(space):
+                    reason = space.get("reason") or "insufficient_space_evidence"
+                    print(f"    空间校验未通过：{reason} {space.get('detail', '')}",
                           flush=True)
-                    if sweep.get("verdict") != "safe":
-                        print("    ⚠ 空间不足，跳过本组（不硬跑）", flush=True)
-                        rows.append({"ok": False, "reason": "insufficient_space",
-                                     "side": side, "steer_cmd": signed,
-                                     "space": space, "analyse": None})
-                        continue
+                    rows.append({"ok": False, "reason": reason, "side": side,
+                                 "steer_cmd": signed, "space": space, "analyse": None})
+                    return 4
                 result = run_probe(
                     remote,
                     [args.speed, signed, args.seconds, label],

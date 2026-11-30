@@ -145,9 +145,9 @@ class TestTapTiming:
             f"close() 之前只有 {len(rm_positions)} 处 tap 清理，"
             "应该有开头 + 收尾两处；只有一处说明收尾那段不在 finally 里"
         )
-        # 离 close 最近的那处，必须在 finally 块内（即 close 之前不远处）
+        # 离 close 最近的那处，必须在收尾 finally 块内。
         last_rm = rm_positions[-1]
-        assert close_at - last_rm < 600, (
+        assert source.index("\n        finally:") < last_rm < close_at, (
             "最近的 tap 清理离 close() 太远，可能在函数开头而不是收尾 finally"
         )
 

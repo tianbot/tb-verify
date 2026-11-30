@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import copy
+import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -215,7 +217,8 @@ class Profile:
         return [f"export {name}={value}"
                 for name, value in self.ros.env_overrides.items()]
 
-    def ros_env_prefix(self, master_uri: str = "http://localhost:11311") -> str:
+    def ros_env_prefix(self, master_uri: str = "http://localhost:11311",
+                       tap_dir: str = "") -> str:
         """拼出「source 环境 + export 正确值」的家用前缀。
 
         与原 `ROS_ENV_PREFIX` 语义一致：
@@ -237,8 +240,12 @@ class Profile:
         # 会被第 4 项环境变量检查当作白名单比对；把录音开关混进去
         # 会让那一项报「变量被改过」的假告警。
         tap = getattr(self.ros, "tap", None)
-        if tap is not None and tap.enabled and tap.dir_env:
-            parts.append(f"export {tap.dir_env}={tap.log_dir}")
+        if tap is not None and tap.dir_env:
+            if tap.enabled and tap_dir:
+                parts.append(f"export {tap.dir_env}={shlex.quote(tap_dir)}")
+                parts.append(f"export TIANBOT_TAP_MB={tap.max_log_mb}")
+            else:
+                parts.append(f"unset {tap.dir_env}")
         return "; ".join(parts) + "; "
 
     def baseline_section(self, key: str) -> Dict[str, Any]:
@@ -408,17 +415,25 @@ def _build_tap(raw: Any, where: str) -> TapConfig:
         raise ProfileError(
             f"{where} 的 tap.max_log_mb 应为整数，实际是 {max_log_mb!r}"
         ) from None
+    if max_log_mb <= 0:
+        raise ProfileError(f"{where} 的 tap.max_log_mb 应大于 0")
 
     log_dir = str(raw.get("log_dir") or "/tmp/tap")
-    if not log_dir.startswith("/"):
+    if not log_dir.startswith("/") or "\0" in log_dir:
         raise ProfileError(
             f"{where} 的 tap.log_dir 应为绝对路径，实际是 {log_dir!r}"
         )
 
+    port_env = str(raw.get("port_env") or "")
+    baudrate_env = str(raw.get("baudrate_env") or "")
+    for field_name, value in (("port_env", port_env), ("baudrate_env", baudrate_env)):
+        if value and not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value):
+            raise ProfileError(f"{where} 的 tap.{field_name} 应为环境变量名")
+
     return TapConfig(
         enabled=enabled,
-        port_env=str(raw.get("port_env") or ""),
-        baudrate_env=str(raw.get("baudrate_env") or ""),
+        port_env=port_env,
+        baudrate_env=baudrate_env,
         log_dir=log_dir,
         max_log_mb=max_log_mb,
     )

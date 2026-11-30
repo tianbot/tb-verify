@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import math
+import uuid
 
 from core.geometry import (correct_for_slip, expected_slip, slip_ratio,
                            steer_from_measurement, summarize)
@@ -263,7 +264,6 @@ def _run_bench(ctx, cfg, result, max_speed, max_dur):
     steer = float(cfg.get("steer_angle", 0.30))
     steer_dur = float(cfg.get("steer_duration", 1.5))
     steer_speed = float(cfg.get("steer_speed", 0.05))
-    yaw_changes = []
     for label, angle in (("bench_steer_left", steer), ("bench_steer_right", -steer)):
         if _cancelled(ctx):
             return statuses, False
@@ -280,27 +280,16 @@ def _run_bench(ctx, cfg, result, max_speed, max_dur):
             ok = False
             continue
         dyaw = data.get("dyaw_deg")
-        yaw_changes.append(dyaw)
+        expected_direction = math.copysign(1.0, angle * steer_speed)
         result.add(f"架空·{side}转 yaw 变化",
-                   f"{dyaw:+.2f}" if dyaw is not None else "?", "°")
-        if dyaw is None or abs(dyaw) < 0.3:
+                   f"{dyaw:+.2f}" if dyaw is not None else "?", "°",
+                   expected="正向" if expected_direction > 0 else "负向")
+        if dyaw is not None and math.isfinite(dyaw) and dyaw * expected_direction <= -0.3:
+            result.add("转向方向", f"{side}转与指令方向相反")
+            return statuses + [Status.FAIL], False
+        if dyaw is None or not math.isfinite(dyaw) or dyaw * expected_direction < 0.3:
             statuses.append(Status.FAIL)
             ok = False
-
-    if len(yaw_changes) == 2 and all(v is not None for v in yaw_changes):
-        left, right = yaw_changes
-        if left is not None and right is not None:
-            if left == 0 or right == 0:
-                statuses.append(Status.FAIL)
-                ok = False
-            elif (left > 0) == (right > 0):
-                # 左右转向 yaw 变化同向 = 有一侧反了
-                statuses.append(Status.FAIL)
-                ok = False
-                result.add("转向方向", "左右同向（异常）",
-                           note="两个方向应产生相反的 yaw 变化")
-            else:
-                result.add("转向方向", "左右相反（正确）")
 
     return statuses, ok
 
@@ -359,27 +348,34 @@ def _run_ground(ctx, cfg, result, max_speed, max_dur, safety=None,
     dur = float(cfg.get("steer_duration", 2.0))
     expected_yaw = float(cfg.get("steer_expected_yaw_deg", 11.0))
     tol_yaw = float(cfg.get("steer_tolerance_deg", 6.0))
-    magnitudes = []
+    progress = []
+    turn_speed = float(cfg.get("forward_speed", 0.10))
     for label, angle in (("落地·左转", steer), ("落地·右转", -steer)):
         if _cancelled(ctx):
             return statuses, False
-        data = _run_motion(ctx, speed=float(cfg.get("forward_speed", 0.10)),
+        data = _run_motion(ctx, speed=turn_speed,
                            steer=angle, duration=dur, label=label,
                            max_speed=max_speed, max_dur=max_dur)
         if _cancelled(ctx):
             return statuses, False
         if data is None:
             result.add(label, "无返回")
-            magnitudes.append(None)
+            progress.append(None)
             continue
         dyaw = data.get("dyaw_deg")
+        expected_signed = math.copysign(expected_yaw, turn_speed * angle)
         result.add(f"{label} yaw", f"{dyaw:+.2f}" if dyaw is not None else "?", "°",
-                   expected=f"|±{expected_yaw}°| ± {tol_yaw}°")
-        magnitudes.append(abs(dyaw) if dyaw is not None else None)
+                   expected=f"{expected_signed:+.1f}° ± {tol_yaw}°")
+        directed = dyaw * math.copysign(1.0, expected_signed) if dyaw is not None else None
+        if directed is not None and math.isfinite(directed) and directed <= -0.3:
+            result.add("转向方向", f"{label}与指令方向相反")
+            ctx.spin_safety_failure = True
+            return statuses + [Status.FAIL], False
+        progress.append(directed if directed is not None and math.isfinite(directed) else None)
 
     low = max(0.0, expected_yaw - tol_yaw)
     high = expected_yaw + tol_yaw
-    statuses.append(judge_repeats(magnitudes, low, high))
+    statuses.append(judge_repeats(progress, low, high))
 
     # ---- 转向互校：左右各转一整圈，比对 odom 与 IMU 的航向 ----
     spin_statuses, spin_ok = _run_spin(ctx, spin_cfg, result, safety,
@@ -438,6 +434,7 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
 
     statuses = []
     verified_all = True
+    ctx.spin_abort_path = f"/tmp/tt-spin-{uuid.uuid4().hex}.abort"
 
     for side, angle, label in (("左", steer, "spin_left"),
                                ("右", -steer, "spin_right")):
@@ -446,12 +443,13 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
             verified_all = False
             continue
 
-        signed_target = target if angle > 0 else -target
+        signed_target = math.copysign(abs(target), angle * speed)
         data = run_probe(
             ctx, "spin_probe",
             f"{speed}", f"{angle}", f"{signed_target}", f"{max_seconds}", label,
             ctx.profile.ros.topic("cmd"), ctx.profile.ros.topic("odom"),
             ctx.profile.ros.topic("imu"),
+            ctx.spin_abort_path,
             timeout=int(max_seconds) + 40,
         )
 
@@ -469,32 +467,41 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
                 ctx.say(f"       ⚠ {side}转：{detail}")
             statuses.append(Status.FAIL)
             verified_all = False
-            continue
+            ctx.spin_safety_failure = True
+            break
 
         if data.get("aborted"):
             result.add(f"{side}转整圈", "用户中断")
             statuses.append(Status.SKIP)
             verified_all = False
-            continue
+            break
 
         imu_deg = data.get("imu_yaw_deg")
         odom_deg = data.get("odom_yaw_deg")
         diff = data.get("yaw_diff_deg")
         closure = data.get("closure_m")
         duration = data.get("duration")
+        direction = math.copysign(1.0, signed_target)
+        if (data.get("safety_failure") or
+                any(type(value) not in (float, int) or not math.isfinite(value)
+                    or value * direction < -5 for value in (imu_deg, odom_deg))):
+            reason = data.get("anomaly") or "航向反馈缺失、无效或与目标方向相反"
+            result.add(f"{side}转安全停止", reason,
+                       note=f"目标 {signed_target:+.0f}°，IMU {imu_deg}°，odom {odom_deg}°")
+            statuses.append(Status.FAIL)
+            ctx.spin_safety_failure = True
+            return statuses, False
 
         # 打滑率提前算：主判据与几何反推都要用。
         # 旧版只在几何反推那段里算，导致判定刚拿不到。
-        slip = slip_ratio(odom_deg, imu_deg) if (odom_deg is not None and imu_deg) else None
+        slip = slip_ratio(odom_deg, imu_deg) if imu_deg else None
         slip_pct = slip * 100.0 if slip is not None else None
 
         result.add(f"{side}转整圈耗时", f"{duration:.1f}" if duration else "?", "s")
         result.add(f"{side}转 IMU 累积", f"{imu_deg:+.1f}", "°",
-                   expected=f"±{target:.0f}°") if imu_deg is not None else \
-            result.add(f"{side}转 IMU 累积", "未取得")
+                   expected=f"{signed_target:+.0f}°")
         result.add(f"{side}转 odom 累积", f"{odom_deg:+.1f}", "°",
-                   expected=f"±{target:.0f}°") if odom_deg is not None else \
-            result.add(f"{side}转 odom 累积", "未取得")
+                   expected=f"{signed_target:+.0f}°")
 
         # ---- 主判据：车体姿态确实转够了 ----
         # 这是唯一直接测量、不受打滑污染的指标：IMU 测的是车体姿态角。
@@ -502,18 +509,14 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
         # **必然**打滑 29%，差值常年 100°+ —— 等于用一个物理上达不到的
         # 标准判它失败。2026-11-10 实测：IMU 转 360.68°（过冲 0.68°，准），
         # 但 odom 463.28°，差 102.6°。
-        if imu_deg is not None:
-            imu_err = abs(abs(imu_deg) - abs(target))
-            result.add(f"{side}转姿态误差", f"{imu_err:.2f}", "°",
-                       expected=f"≤ {tol:.0f}°",
-                       note=(f"IMU 实测 {imu_deg:+.1f}° 相对目标 "
-                             f"{signed_target:+.0f}° 的偏差"))
-            st = judge_max_only(imu_err, tol, warn_at)
-            statuses.append(st)
-            if st is not Status.PASS:
-                verified_all = False
-        else:
-            statuses.append(Status.SKIP)
+        imu_err = abs(imu_deg - signed_target)
+        result.add(f"{side}转姿态误差", f"{imu_err:.2f}", "°",
+                   expected=f"≤ {tol:.0f}°",
+                   note=(f"IMU 实测 {imu_deg:+.1f}° 相对目标 "
+                         f"{signed_target:+.0f}° 的偏差"))
+        st = judge_max_only(imu_err, tol, warn_at)
+        statuses.append(st)
+        if st is not Status.PASS:
             verified_all = False
 
         # ---- 打滑率：与几何理论值对比，不是「越小越好」----
@@ -628,7 +631,7 @@ def emergency_stop(ctx, reason: str = "用户请求停止") -> None:
     发两帧零速（前进 0、转向 0），确保底盘收到。
     """
     from core.remote import ros
-    from core.ssh import Remote
+    from core.ssh import Remote, shquote
 
     ctx.say(f"       ■ 紧急停车（{reason}）")
     try:
@@ -639,9 +642,12 @@ def emergency_stop(ctx, reason: str = "用户请求停止") -> None:
             # 必须先让正在旋转的探针自己停下。
             # 转圈探针以 20 Hz 持续发指令，这里另开连接发的零速
             # 会在 50 ms 内被它覆盖 —— 光发零速是停不住车的。
-            quick.run("touch /tmp/tt_spin_abort", timeout=8, record=False)
+            abort_path = getattr(ctx, "spin_abort_path", "")
+            abort_ok = not abort_path or quick.run(
+                f"touch -- {shquote(abort_path)}", timeout=8, record=False).ok
+            sent = False
             for _ in range(2):
-                quick.run(
+                command = quick.run(
                     ros(
                         f"timeout 3 rostopic pub -1 "
                         f"{ctx.profile.ros.topic('cmd')} "
@@ -651,6 +657,9 @@ def emergency_stop(ctx, reason: str = "用户请求停止") -> None:
                     ),
                     timeout=12, record=False,
                 )
+                sent = sent or command.ok
+            if not abort_ok or not sent:
+                raise RuntimeError("未能确认停止通知或零速指令已发送")
         finally:
             quick.close()
         ctx.say("       ■ 已通知探针停车，零速指令已发送")
