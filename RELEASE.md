@@ -1,6 +1,6 @@
 # MyGo P0 发布流程
 
-发布资产包含 `tb-p0`、`tb-p0-ui` 和 `product-plugins/`。Linux 和 macOS 使用 `.tar.gz`，Windows 使用 `.zip`。每个归档配套一个 `.sha256` 文件。
+`tb-verify-*` 发布归档包含 `tb-verify`（Windows 下为 `tb-verify.exe`）和 `product-plugins/`。Linux 和 macOS 使用 `.tar.gz`，Windows 使用 `.zip`。每个归档配套一个 `.sha256` 文件。
 
 ## GitHub Actions
 
@@ -18,22 +18,24 @@
 - **手动构建**。工作流进入默认分支后，在 **Actions → Cross-platform Release → Run workflow** 选择源码 ref，或填写已有 `tag`，保留 `publish` 关闭。产物可在运行页面的 **Artifacts** 下载。未填写 `tag` 时文件名包含构建提交的 SHA。
 - **手动发布**。填写已有的 `tag` 并启用 `publish`，可为该 tag 创建 Release。已发布的同名 Release 保留原有资产。完成后核对 tag、提交、资产和校验和。
 
-GitHub Release 的 tag 标识此次 P0 发布，MyGo 库版本由 `platform/go.mod` 决定。当前发行资产未配置发布者签名或 macOS 公证。自动验证使用模拟插件和数据。
+GitHub Release 的 tag 标识此次 P0 发布，MyGo 库版本由根目录 `go.mod` 决定。当前发行资产未配置发布者签名或 macOS 公证。自动验证使用模拟插件和数据。
 
 ## 本地构建与校验
 
-以下命令以 Linux amd64 为例，从仓库根目录执行。构建其他目标时，同步替换 `GOOS`、`GOARCH` 和归档参数，例如 Windows amd64 对应 `windows`、`amd64` 和 `windows-amd64`。
+以下命令以 Linux amd64 为例，从仓库根目录执行。构建其他目标时，同步替换 `GOOS`、`GOARCH` 和 `target`。Windows amd64 使用 `windows`、`amd64`、`windows-amd64`，输出文件名为 `tb-verify.exe`。
 
 ```bash
-mkdir -p dist/release-bin
-(cd platform && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -o ../dist/release-bin/ ./cmd/tb-p0 ./cmd/tb-p0-ui)
-python -m tools.package_release linux-amd64 "sha-$(git rev-parse HEAD)"
-(cd dist/release && sha256sum --check "tb-verify-sha-$(git rev-parse HEAD)-linux-amd64.tar.gz.sha256")
+target=linux-amd64
+version="sha-$(git rev-parse HEAD)"
+mkdir -p "dist/release-bin/$target"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -o "dist/release-bin/$target/tb-verify" ./cmd/tb-verify
+python -m tools.package_release "$target" "$version"
+(cd dist/release && sha256sum --check "tb-verify-$version-$target.tar.gz.sha256")
 ```
 
 验证已下载资产时，把归档与 `.sha256` 保存在同一目录。Linux 用 `sha256sum --check <校验文件>`，macOS 用 `shasum -a 256 -c <校验文件>`。Windows 可用 PowerShell 的 `Get-FileHash <归档> -Algorithm SHA256` 并与 `.sha256` 内容比对。
 
 ## 历史 Windows Qt 产物
 
-旧版 Windows Qt 产物可在历史 [GitHub Releases](https://github.com/tianbot/tb-verify/releases) 查阅。旧版 Qt 源码当前 `2.4.0` 尚未发布。`build.py`、`core/__init__.py` 中的版本及 `tools/prepare_release.py` 仍用于旧版构建与清单校验。`tools/create_release.py`、`tools/update_release.py`、`tools/publish_release.py` 是已停用的历史入口。
+现行 Qt 检测工具的构建及历史 Windows 产物见 [Qt 构建说明](python/RELEASE.md)。

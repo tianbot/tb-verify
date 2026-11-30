@@ -10,30 +10,30 @@
 
 新平台按[技术方案](design/mygo-plugin-platform.md)的 P0–P5 推进，插件与运行时遵守[接口契约](design/plugin-api-v1.md)，界面参考 [UI/UX 方案](design/mygo-ui-ux.md)。
 
-**当前实现状态**：P0 探针已落地于 `platform/`（Go），包含插件包校验、协议 schema、
-JS/TS 沙箱、一次性子进程探针和原生界面 spike。检测运行时会话、设备能力、证据归档
-与正式 UI 尚未实现，与现有 Python 程序无集成。验证命令见下表 `platform/` 一行；
-不要把设计文档里的示例当作现有能力。
+Go P0 入口位于 `cmd/tb-verify/`，内部实现位于 `internal/`，包含插件包校验、协议 schema、
+JS/TS 沙箱、一次性子进程探针和原生界面预览。检测运行时会话、设备能力、证据归档
+与正式 UI 仍在规划中。现行 Qt 程序位于 `python/`，独立加载 Python 检测模块和车端探针。
 
 每阶段保留源码 SHA、插件与基线摘要、替身/实车区别、平台和失败路径证据。插件加载或无头测试通过不等于目标系统、设备安全或产品验收完成。新增必需能力会影响协议、适配器、结果完整性和界面，需要共同验证。当前 Python 代码仍按下表验证，新平台文档不改变现有运行行为。
 
 ## 按改动选择验证
 
-安装运行依赖 `python -m pip install -r requirements.txt` 和测试依赖 `python -m pip install pytest`；命令从仓库根目录运行。
+安装运行及测试依赖 `python -m pip install -r python/requirements.txt pytest`。以下命令从仓库根目录运行。
 
 | 改动 | 最小验证 |
 | --- | --- |
 | Agent 规则、桥接、贡献模板或本指南 | `python tools/check_agent_rules.py`；`python -m pytest tests/test_agent_rules.py -q`；`git diff --check` |
-| 产品配置、检测项、共享核心或报告 | 对应测试和 `python -m pytest tests/test_checks_smoke.py tests/test_harness_contract.py -q`；确认受影响的图形界面行为 |
+| 产品配置、检测项、共享核心或报告 | 对应测试和 `python -m pytest python/tests/test_checks_smoke.py python/tests/test_harness_contract.py -q`；确认受影响的图形界面行为 |
 | UI 或连接流程 | 对应 UI／连接测试；无显示环境设 `QT_QPA_PLATFORM=offscreen` |
-| 资源、动态模块、打包逻辑 | `python app.py --self-check` 和 `python -m pytest tests/test_harness_contract.py tests/test_build_entrypoints.py -q`；产物交付前还须在目标系统检查实际产物 |
-| 发布清单或发布说明 | `python -m pytest tests/test_prepare_release.py -q`；按[发布流程](../RELEASE.md)核对版本、源码、附件和实际发布状态 |
-| `platform/`（Go 平台探针） | 在 `platform/` 下：`go vet ./...`、`go test -race ./...`；插件包结构改动另跑 `go run ./cmd/tb-p0 check <插件目录> <os/arch>`；沙箱或协议改动另跑 `go run ./cmd/tb-p0 smoke <entry>` |
+| 资源、动态模块、Qt 打包 | `python python/app.py --self-check` 和 `python -m pytest python/tests/test_harness_contract.py python/tests/test_build_entrypoints.py -q`；产物交付前还须在目标系统检查实际产物 |
+| Qt 发布清单 | `python -m pytest python/tests/test_prepare_release.py -q`；按 [Qt 构建说明](../python/RELEASE.md) 核对版本和产物 |
+| Go 平台 | `go vet ./...`、`go test -race ./...`；插件包结构改动另跑 `go run ./cmd/tb-verify check <插件目录> <os/arch>`；沙箱或协议改动另跑 `go run ./cmd/tb-verify smoke <entry>` |
+| Go 发布归档 | 按 [Go 发布流程](../RELEASE.md) 构建、打包并验证 SHA-256；使用 `actionlint` 校验工作流 |
 
-`platform/` 需要 Go 工具链，版本以 `platform/go.mod` 的 `go` 指令为准。
+Go 工具链版本以根目录 `go.mod` 的 `go` 指令为准。运行 `go generate ./internal/protocol` 更新 TypeScript SDK。
 MyGo [发布工作流](../.github/workflows/release.yml)会在推送版本 tag 或手动触发时运行 Go 验证。当前 Python 程序的验证不需要 Go。
 
-完整回归使用 `python -m pytest tests -q`。规则检查器只校验仓库内文档链接、标题和工具桥接；产品清单检查覆盖已发现的产品配置与入口打包清单，不能证明所有运行分支或真实产物可用。
+完整回归使用 `python -m pytest -q`，包含 `python/tests/` 和仓库级 `tests/`。规则检查器只校验仓库内文档链接、标题和工具桥接；产品清单检查覆盖已发现的产品配置与入口打包清单，不能证明所有运行分支或真实产物可用。
 
 ## 车辆与证据
 

@@ -2,19 +2,19 @@
 
 本文记录 tb-verify 当前的架构和已确认决策。
 
-> **编号说明**：2026-11-13 起检测项按 `profile.yaml` 重新编号，**编号 = 执行顺序**（ADR-0009）。各 ADR 正文里出现的编号是**写作当时**的编号，不随重排改动 —— 查当前编号请看 `products/tianracer_t110_rdk/profile.yaml`。
+> **编号说明**：2026-11-13 起检测项按 `profile.yaml` 重新编号，**编号 = 执行顺序**（ADR-0009）。各 ADR 正文里出现的编号是**写作当时**的编号，不随重排改动。当前编号见 `python/products/tianracer_t110_rdk/profile.yaml`。历史 ADR 中的 Python 源码路径相对于 `python/`。
 具体背景与取舍见各项 ADR；已决定但尚未实现的内容会标明差距，候选方案不作为现行能力。产品目标和检测清单见[产品说明](../product.md)。
 
 ## 已确定的新平台方向
 
 [ADR-0006](0006-mygo-plugin-platform.md) 确认以 MyGo 桌面壳、独立检测运行时和 JS/TS 产品插件构建多机器人检测平台，架构与 UI/UX 参考 `mygo-music`。插件提供产品流程、判定和交互描述，运行时负责会话、设备能力、停止、恢复和证据；原生 SDK 按需经辅助程序接入。
 
-目前[技术方案](../design/mygo-plugin-platform.md)、[插件接口](../design/plugin-api-v1.md)和[UI/UX 设计](../design/mygo-ui-ux.md)已完成；**P0 探针已实现**（`platform/`，2026-11-07），包含包校验、协议 schema、JS 沙箱、一次性子进程探针与原生界面 spike。检测运行时会话、设备能力、证据归档与正式 UI 尚未实现，与现有 Python 程序无集成。下述当前架构仍指 Python 实现；NSH 是独立探索，不构成新平台的成本或实施依赖。
+目前[技术方案](../design/mygo-plugin-platform.md)、[插件接口](../design/plugin-api-v1.md)和[UI/UX 设计](../design/mygo-ui-ux.md)已完成。**P0 探针已实现**（2026-11-07，现入口为 `cmd/tb-verify/`），包含包校验、协议 schema、JS 沙箱、一次性子进程探针与原生界面预览。检测运行时会话、设备能力、证据归档与正式 UI 仍在规划中。下述架构指独立运行的 Python 实现。
 
 ## 入口与产品配置
 
 <!-- ai-lint: ok 正文和表格重复 链接路径与索引重复，便于从相关架构跳转 -->
-- Python 检测工具的图形界面入口是 `app.py`；检测核心、报告及产品配置在同一仓库。见[共用核心决策](0001-shared-core-and-product-profiles.md)。
+- Python 检测工具的图形界面入口是 `python/app.py`。检测核心、报告及产品配置都位于 `python/`。见[共用核心决策](0001-shared-core-and-product-profiles.md)。
 - 产品定义和阈值分别由 `profile.yaml`、`baseline.yaml` 提供；产品配置决定检测项及执行顺序，加载时检查阶段顺序与必需配置。新增能力可能需要代码修改。
 
 ## 检测与交付
@@ -100,7 +100,7 @@
 ## 连接与发布
 
 - 有线连接可能在车端创建持久 Wi-Fi 配置；自动运行模式可能启停 ROS，使用痕迹清理会删除车端数据。使用及副作用见[项目说明](../../README.md)与[开发指南](../development.md)。
-- Windows 图形界面打包与发布见[发布流程](../../RELEASE.md)。CI 当前未启用。
+- Windows 图形界面打包见 [Qt 构建说明](../../python/RELEASE.md)。常规 CI 模板当前未启用。
 
 ## 决策记录
 

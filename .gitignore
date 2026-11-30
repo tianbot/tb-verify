@@ -14,11 +14,11 @@ build/
 dist/
 *.spec
 
-# Go 构建产物（platform/cmd 下三个命令的默认输出）
-platform/tb-p0
-platform/tb-p0-ui
-platform/schema-ts
-platform/bin/
+# Go 命令的默认构建产物
+/tb-verify
+/tb-verify.exe
+/schema-ts
+/schema-ts.exe
 
 # Python
 __pycache__/
