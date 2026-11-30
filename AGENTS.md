@@ -1,11 +1,11 @@
 # 项目协作指南
 
-本仓库是车辆出厂检测工具 tb-verify。入口是 `app.py`（图形界面）；`ui/` 管界面，`core/` 管连接、执行、判定和报告，`checks/` 管检测项，`probes/` 是在车端运行的脚本。产品配置和报告资源位于 `products/`、`report/`。
+本仓库是车辆出厂检测工具 tb-verify。现行 Qt 应用入口是 `python/app.py`；`python/ui/` 管界面，`python/core/` 管连接、执行、判定和报告，`python/checks/` 管检测项，`python/probes/` 是在车端运行的脚本。产品配置和报告资源位于 `python/products/`、`python/report/`。
 
 后续平台采用 MyGo 桌面壳、独立检测运行时和产品插件，方向已确认。
-**P0 探针已落地于 `platform/`**（包校验、协议 schema、MoeJS 沙箱、一次性子进程探针、原生界面 spike）；检测运行时会话、设备能力、证据归档与正式 UI 尚未实现，与现有 Python 程序无集成。
+**Go P0 入口位于 `cmd/tb-verify/`**，实现位于 `internal/`，包含包校验、协议 schema、MoeJS 沙箱、一次性子进程探针和原生界面预览。检测运行时会话、设备能力、证据归档与正式 UI 仍在规划中。现行 Python 程序独立运行。
 设计或实现新平台、插件、运行时和 UI/UX 时，先读[技术方案](docs/design/mygo-plugin-platform.md)及其接口、界面文档；当前 Python 行为与未来能力分开说明。
-`platform/` 使用 Go，验证命令见[开发指南](docs/development.md)。MyGo 的发布验证由[发布工作流](.github/workflows/release.yml)运行，常规分支和 PR 的 CI 模板仍未启用。
+Go 模块位于仓库根目录，验证命令见[开发指南](docs/development.md)。MyGo 的发布验证由[发布工作流](.github/workflows/release.yml)运行，常规分支和 PR 的 CI 模板仍未启用。
 NSH 探索不作为新平台选型成本或实施前置条件。
 
 ## 协作与授权
@@ -17,10 +17,10 @@ NSH 探索不作为新平台选型成本或实施前置条件。
 
 ## 修改边界
 
-- 产品差异放在 `products/<产品id>/profile.yaml` 和 `baseline.yaml`；新增产品以 `products/_template/` 为起点。修改配置加载或校验时参考 `core/profile.py`，必需字段缺失应报出可定位的错误，不能静默套用其他标准。
-- 检测项由配置动态加载。新增或重命名检测模块时，同步检查配置、`build.py` 的 `CHECK_MODULES`、`app.py` 的自检清单，确保源码和打包产物都能加载。
+- 产品差异放在 `python/products/<产品id>/profile.yaml` 和 `baseline.yaml`；新增产品以 `python/products/_template/` 为起点。修改配置加载或校验时参考 `python/core/profile.py`，必需字段缺失应报出可定位的错误，不能静默套用其他标准。
+- 检测项由配置动态加载。新增或重命名检测模块时，同步检查配置、`python/build.py` 的 `CHECK_MODULES`、`python/app.py` 的自检清单，确保源码和打包产物都能加载。
 - 车端探针只依赖 Python 标准库和车端 ROS / `rospy`，不要假设上位机的 Python 包存在于车端。
-- 使用 `core/paths.py` 区分只读资源和可写输出，兼顾源码运行与 PyInstaller 环境；报告不能写进打包后的临时解压目录。
+- 使用 `python/core/paths.py` 区分只读资源和可写输出，兼顾源码运行与 PyInstaller 环境；报告不能写进打包后的临时解压目录。
 - 修改检测核心时验证图形界面调用和打包后的资源加载。
 
 ## 安全与结果
@@ -31,8 +31,8 @@ NSH 探索不作为新平台选型成本或实施前置条件。
 
 ## 验证
 
-- 安装运行与测试依赖：`python -m pip install -r requirements.txt pytest`。完整回归运行 `python -m pytest tests -q`；无显示环境运行 UI 测试时设置 `QT_QPA_PLATFORM=offscreen`。
-- 变更产品配置、资源、动态导入或打包逻辑时，运行 `python app.py --self-check`；涉及 Windows 打包产物时，还需验证产物本身的自检。源码自检不能证明打包产物或实车行为。
-- `build.py` 清理 `build/ui/` 并覆盖同名产物，不会删除 `dist/` 里的其他文件；运行前检查是否有需保留的文件。打包与发布流程见 `RELEASE.md`；发布、推送和打标签须获得相应授权。
+- 安装运行与测试依赖：`python -m pip install -r python/requirements.txt pytest`。在仓库根目录运行 `python -m pytest -q` 执行完整回归。无显示环境运行 UI 测试时设置 `QT_QPA_PLATFORM=offscreen`。
+- 变更产品配置、资源、动态导入或打包逻辑时，运行 `python python/app.py --self-check`。涉及 Windows 打包产物时，还需验证产物本身的自检。源码自检不能证明打包产物或实车行为。
+- `python/build.py` 清理 `python/build/ui/` 并覆盖同名产物，不会删除 `python/dist/` 里的其他文件。运行前检查是否有需保留的文件。打包与发布流程见 [Qt 构建说明](python/RELEASE.md) 和 [Go 发布流程](RELEASE.md)。发布、推送和打标签须获得相应授权。
 - 交付时说明执行过的验证及未运行项；测试替身或离屏 UI 结果不能描述为实车验证。
 - 修改本文件、[开发指南](docs/development.md)、贡献模板或工具桥接时运行 `python tools/check_agent_rules.py` 和 `python -m pytest tests/test_agent_rules.py -q`。检查通过不代表授权、独立审查或业务验收已完成。

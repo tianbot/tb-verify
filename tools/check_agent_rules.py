@@ -20,8 +20,8 @@ SOURCES = (
 # 活下来的（2026-11-07 审查 M1）。但要排除构建产物、依赖与历史快照：
 #   dist/            打包产物，内容随构建变
 #   .codewhale/      历史审查快照，当时路径不代表现在有效
-#   platform/product-plugins/  插件包，资源由打包时生成
-SCAN_SKIP = ("dist", ".git", "node_modules", ".codewhale",
+#   product-plugins/  模拟插件包
+SCAN_SKIP = ("build", "dist", ".git", "node_modules", ".codewhale", ".venv",
              "product-plugins", "__pycache__", ".pytest_cache")
 SECTIONS = ("协作与授权", "修改边界", "安全与结果", "验证")
 LINK = re.compile(r"!?\[[^\]\n]*\]\(([^)\n]+)\)")

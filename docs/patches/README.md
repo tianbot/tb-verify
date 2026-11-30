@@ -104,8 +104,8 @@ options.c_cflag |= IXON | IXOFF | IXANY;              // 应在 c_iflag
 前缀用 `TIANBOT_` 而不是 `TIANRACER_`：本仓库服务多种车型
 （`param/` 下有 t108、tom06、tom08、motec_diff 等），录音是通用能力。
 
-录音产物与桥接完全一致，都是**纯原始字节流**，`core/protocol.py` 的
-`FrameParser` 与 `checks/protocol.py` 零改动可用：
+录音产物与桥接完全一致，都是**纯原始字节流**，`python/core/protocol.py` 的
+`FrameParser` 与 `python/checks/protocol.py` 可直接使用：
 
 ```
 <dir>/to_mcu.raw      上位机 → 下位机
@@ -115,7 +115,7 @@ options.c_cflag |= IXON | IXOFF | IXANY;              // 应在 c_iflag
 内嵌驱动用 `O_TRUNC` 打开录音文件。tb-verify 自动启动 bringup 时，在
 `ros.tap.log_dir` 内为每轮检测分配一个私有子目录并传给驱动。接入已有
 bringup 的 attach 模式缺少已验证的采集会话，第 12 项会标记为未验证。
-手动运行 `tools/tap_probe.py` 前请停止已有 bringup，工具会另外创建私有子目录。
+手动运行 `python/tools/tap_probe.py` 前请停止已有 bringup，工具会另外创建私有子目录。
 
 ## 应用
 

@@ -1,4 +1,4 @@
-"""Package the MyGo P0 binaries and fixtures and write their archive checksum."""
+"""Package the tb-verify binary and product plugins and write their archive checksum."""
 
 import argparse
 import hashlib
@@ -21,17 +21,16 @@ def main() -> None:
     suffix = ".exe" if windows else ""
     if not args.version.isascii() or not args.version.replace(".", "").replace("-", "").isalnum():
         parser.error("version must contain only ASCII letters, digits, dots and hyphens")
-    binaries = [
-        dist / "release-bin" / f"{name}{suffix}" for name in ("tb-p0", "tb-p0-ui")
+    binary = dist / "release-bin" / args.target / f"tb-verify{suffix}"
+    if not binary.is_file():
+        parser.error(f"missing build output: {binary}")
+    plugins = ROOT / "product-plugins"
+    plugin_files = [path for path in sorted(plugins.rglob("*")) if path.is_file()]
+    if not plugin_files:
+        parser.error(f"missing product plugins: {plugins}")
+    entries = [(binary, binary.name)] + [
+        (path, path.relative_to(ROOT).as_posix()) for path in plugin_files
     ]
-    fixtures = ROOT / "platform" / "product-plugins"
-    entries = [(binary, binary.name) for binary in binaries] + [
-        (path, path.relative_to(fixtures.parent).as_posix())
-        for path in sorted(fixtures.rglob("*")) if path.is_file()
-    ]
-    for binary in binaries:
-        if not binary.is_file():
-            parser.error(f"missing build output: {binary}")
 
     output = dist / "release"
     output.mkdir(parents=True, exist_ok=True)
