@@ -32,10 +32,28 @@ def _env(autoescape: bool = False) -> Environment:
         keep_trailing_newline=True,
     )
     environment.filters["pct"] = lambda v: f"{float(v) * 100:.0f}%"
+    # Markdown 表格单元格：竖线会把一行拆成多列，换行会把一行拆成两行。
+    # 车端文本（主机名、traceback、命令输出）里这两者都可能出现，
+    # 不转义的话表格结构会被打断 —— 交付物本身就是被破坏的（PR5 审查 P2-4）。
+    # 只在表格里用，正文不用（正文里的 `|` 和换行是正常排版）。
+    environment.filters["mdcell"] = _md_cell
     # 模板里要直接写 phase_label(item.phase) 而不是让每个调用点
     # 自己拼中文 —— 环节名只允许有一个来源（core.verdict.PHASE_LABELS）。
     environment.globals["phase_label"] = phase_label
     return environment
+
+
+def _md_cell(value) -> str:
+    """把任意值压成可以安全放进 Markdown 表格单元格的一行文本。
+
+    三件事：转义竖线（`\|`）、把换行换成空格、去掉首尾空白。
+    顺序重要：先转义竖线再处理换行 —— 反过来的话转义产生的反斜杠
+    会与换行交出错乱。
+    """
+    text = "" if value is None else str(value)
+    text = text.replace("|", "\\|")
+    text = " ".join(text.splitlines())
+    return text.strip()
 
 
 def _safe_filename_part(text: str) -> str:

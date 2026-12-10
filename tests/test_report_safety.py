@@ -252,3 +252,37 @@ class TestSpinUnreachedIsSkip:
         assert "Status.SKIP" in branch, "该分支应记 SKIP"
         assert "Status.WARN" not in branch, "该分支不该记 WARN"
 
+
+class TestMarkdownTableCellEscaping:
+    """P2-4：车端文本含竖线/换行时不能破坏 md 表格结构。
+
+    title / summary / 测量值都可能来自车端命令输出（主机名、traceback、
+    ls -l 结果），其中竖线会被 Markdown 当成列分隔符，换行会拆断表格行。
+    """
+
+    def test_pipe_and_newline_do_not_break_tables(self, tmp_path):
+        import re
+        from core.reporting import render
+
+        item = CheckResult(number=1, title="含|竖线", status=Status.FAIL,
+                           phase="static", summary="说明|也含\n换行")
+        item.add("电压|电流", "1|2", expected="3|4")
+        report = Report(host="h", user="u", started_at="2026-11-27 10:00:00")
+        report.add(item)
+
+        md, _ = render(report, tmp_path)
+        text = md.read_text(encoding="utf-8")
+        assert "含\\|竖线" in text
+        assert "电压\\|电流" in text
+
+        unescaped = re.compile(r"(?<!\\)\|")
+        width = None
+        for line in text.splitlines():
+            if not line.startswith("|"):
+                width = None
+                continue
+            n = len(unescaped.findall(line))
+            if width is None:
+                width = n
+            else:
+                assert n == width, "列数不一致: %r" % line

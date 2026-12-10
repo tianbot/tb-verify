@@ -27,8 +27,8 @@ from core.reporting import render
 from core.runner import Runner, default_registry
 # 模块级导入：WiredSetupWorker 与 CleanupWorker 都要用。
 # 之前只有 CleanupWorker 在函数内局部 import，导致有线模式 NameError。
-from core.ssh import Remote
-from core.verdict import Report, Status
+from core.ssh import Remote, shquote
+from core.verdict import CheckResult, Report, Status
 
 from .cards import CheckCard
 from .switch import CapsuleSwitch, ConnectionSwitch
@@ -316,6 +316,130 @@ class WiredSetupWorker(QThread):
                 pass
 
 
+def build_sync_probe(path: str, branch: str = "") -> str:
+    """生成车端取数脚本：fetch + 分支 + 上游 + ahead/behind。
+
+    ## 为什么不用 `git fetch | tail -3`（2026-11-19 审查 P1-10）
+
+    管道的退出码是**最后一段**的。`git fetch 2>&1 | tail -3` 无论
+    fetch 是认证失败、超时还是成功，都以 `tail` 的 0 退出 —— 原来的
+    `if not res.ok` 永远为假，于是任何失败都显示「已更新远端引用」。
+
+    这里先把 fetch 输出存进变量，再 `rc=$?` 当场取回真实退出码，
+    然后才 tail 显示。`FETCH_RC=` 这行由解析器读，不靠尾段退出码。
+
+    其余行是机器可读的 KEY=VALUE：BRANCH/SHORT/DIRTY/UPSTREAM/AHEAD_BEHIND。
+    ahead/behind 用 `git rev-list --left-right --count HEAD...<ref>`，
+    左数 = 本地独有（领先），右数 = 远端独有（落后）。
+    """
+    want = f"WANT_BRANCH={shquote(branch)}" if branch else "WANT_BRANCH=''"
+    return (
+        f"cd {path} 2>/dev/null || {{ echo 'SYNC_STATE=path_missing'; exit 3; }}\n"
+        "out=$(timeout 40 git fetch origin 2>&1); rc=$?\n"
+        "printf '%s\\n' \"$out\" | tail -3\n"
+        "echo \"FETCH_RC=$rc\"\n"
+        f"{want}\n"
+        "echo \"BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\"\n"
+        "echo \"SHORT=$(git log -1 --format='%h %s' 2>/dev/null)\"\n"
+        "echo \"DIRTY=$(git status --short 2>/dev/null | wc -l)\"\n"
+        "ref=''\n"
+        'if [ -n "$WANT_BRANCH" ] && '
+        'git rev-parse --verify --quiet "origin/$WANT_BRANCH" >/dev/null 2>&1; '
+        'then ref="origin/$WANT_BRANCH"; fi\n'
+        "if [ -z \"$ref\" ]; then "
+        "ref=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); fi\n"
+        "echo \"UPSTREAM=$ref\"\n"
+        'if [ -n "$ref" ]; then echo "AHEAD_BEHIND=$(git rev-list '
+        '--left-right --count HEAD...$ref 2>/dev/null)"; fi\n'
+    )
+
+
+def parse_sync_probe(stdout: str, exit_code: int, stderr: str = "") -> dict:
+    """解析 `build_sync_probe` 的输出。不抛异常，缺字段就留空。"""
+    info = {
+        "fetch_rc": None,
+        "branch": "",
+        "short": "",
+        "dirty": 0,
+        "upstream": "",
+        "ahead": None,
+        "behind": None,
+        "path_missing": False,
+        "transport_error": "",
+        "tail": [],
+    }
+    if exit_code == -1:
+        # Remote.run 统一用 -1 表示连接/执行失败，此时不会有任何 KEY=VALUE
+        info["transport_error"] = (stderr or "SSH 执行失败").strip()[:200]
+        return info
+
+    for line in (stdout or "").splitlines():
+        if line.startswith("SYNC_STATE=path_missing"):
+            info["path_missing"] = True
+        elif line.startswith("FETCH_RC="):
+            raw = line[len("FETCH_RC="):].strip()
+            info["fetch_rc"] = int(raw) if raw.lstrip("-").isdigit() else None
+        elif line.startswith("BRANCH="):
+            info["branch"] = line[len("BRANCH="):].strip()
+        elif line.startswith("SHORT="):
+            info["short"] = line[len("SHORT="):].strip()
+        elif line.startswith("DIRTY="):
+            raw = line[len("DIRTY="):].strip()
+            info["dirty"] = int(raw) if raw.isdigit() else 0
+        elif line.startswith("UPSTREAM="):
+            info["upstream"] = line[len("UPSTREAM="):].strip()
+        elif line.startswith("AHEAD_BEHIND="):
+            parts = line[len("AHEAD_BEHIND="):].split()
+            if len(parts) == 2 and all(p.isdigit() for p in parts):
+                info["ahead"], info["behind"] = int(parts[0]), int(parts[1])
+        elif line and "=" not in line:
+            info["tail"].append(line)
+    return info
+
+
+def describe_repo_sync(repo: str, info: dict) -> tuple:
+    """把解析结果写成一句人话 + 是否算「检查成功」。
+
+    返回 (line, ok)。ok 的含义是「读者能据此判断与远端的差距」，
+    不是「命令跑过了」—— 无上游分支时分不清落后多少，也算没成功。
+    失败/超时的分支**绝不**写「已更新远端引用」。
+    """
+    if info["transport_error"]:
+        return (f"{repo}: 无法执行（{info['transport_error']}）", False)
+    if info["path_missing"]:
+        return (f"{repo}: 车上没有这个仓库目录", False)
+
+    rc = info["fetch_rc"]
+    if rc is None:
+        return (f"{repo}: fetch 结果无法解析（车上未返回退出码）", False)
+    if rc == 124:
+        return (f"{repo}: fetch 超时（40 秒），远端引用未更新", False)
+    if rc == 3:
+        return (f"{repo}: 车上没有这个仓库目录", False)
+    if rc != 0:
+        tip = info["tail"][-1].strip() if info["tail"] else "无输出"
+        return (f"{repo}: fetch 失败（rc={rc}，{tip}）—— 远端引用未更新", False)
+
+    branch = info["branch"] or "未知分支"
+    where = f"{branch} @ {info['short']}" if info["short"] else branch
+    dirty = (f"{info['dirty']} 项未提交改动" if info["dirty"]
+             else "工作区干净")
+    if not info["upstream"]:
+        return (f"{repo}: 已取回远端引用，但当前 {where} 无上游分支，"
+                f"无法计算落后多少提交（{dirty}）", False)
+    if info["behind"] is None or info["ahead"] is None:
+        return (f"{repo}: 已取回远端引用，但无法读取与 "
+                f"{info['upstream']} 的 ahead/behind（{where}，{dirty}）", False)
+
+    if info["behind"]:
+        gap = f"车上代码比远端（{info['upstream']}）旧 {info['behind']} 个提交"
+    else:
+        gap = f"车上代码与远端（{info['upstream']}）一致"
+    ahead = (f"，本地领先 {info['ahead']} 个提交（尚未推送）"
+             if info["ahead"] else "")
+    return (f"{repo}: {where}，{gap}{ahead}，{dirty}", True)
+
+
 class CodeSyncWorker(QThread):
     """对车上仓库执行 git fetch，并列出与远端的差异。
 
@@ -338,7 +462,6 @@ class CodeSyncWorker(QThread):
 
     def run(self) -> None:
         from core import profile as product_profile
-        from core.ssh import Remote
 
         lines = []
         ok = True
@@ -347,6 +470,9 @@ class CodeSyncWorker(QThread):
             profile = product_profile.load(self._profile_id)
             repos = profile.ros.repos or []
             ws = profile.ros.workspace
+            # 配置里指定的交付分支（{仓库名: 分支名}）。有就用它当对照目标，
+            # 否则退回当前分支自己的 upstream —— 审查要求读「配置指向的分支」。
+            target_branches = dict(profile.ros.allowed_local_branches or {})
 
             remote = Remote(self._host, self._user, self._password)
             remote.connect()
@@ -355,45 +481,21 @@ class CodeSyncWorker(QThread):
                 path = f"{ws}/src/{repo}"
                 self.output.emit(f"  {repo}: git fetch …")
                 res = remote.run(
-                    f"cd {path} 2>/dev/null || exit 3; "
-                    "timeout 40 git fetch origin 2>&1 | tail -3",
-                    timeout=90, record=False,
+                    build_sync_probe(path, target_branches.get(repo, "")),
+                    timeout=120, record=False,
                 )
-                if not res.ok:
+                info = parse_sync_probe(
+                    res.stdout or "", res.exit_code, res.stderr or "")
+                line, repo_ok = describe_repo_sync(repo, info)
+                lines.append(line)
+                if not repo_ok:
                     ok = False
-                    lines.append(f"{repo}: fetch 失败（远端不可达或无权限）")
-                    continue
-
-                info = remote.run(
-                    f"cd {path} 2>/dev/null || exit 3\n"
-                    'echo "BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"\n'
-                    "echo \"SHORT=$(git log -1 --format='%h %s' --date=short 2>/dev/null)\"\n"
-                    "echo '---'\n"
-                    "git status --short 2>/dev/null | wc -l\n"
-                    "git rev-list --count HEAD 2>/dev/null\n",
-                    timeout=30, record=False,
-                ).stdout or ""
-                branch = ""
-                short = ""
-                dirty = 0
-                for ln in info.splitlines():
-                    if ln.startswith("BRANCH="):
-                        branch = ln[7:].strip()
-                    elif ln.startswith("SHORT="):
-                        short = ln[6:].strip()
-                # 未提交改动数：first line after ---
-                after = info.partition("---")[2].strip().splitlines()
-                if after:
-                    try:
-                        dirty = int(after[0].strip())
-                    except ValueError:
-                        dirty = 0
-
-                lines.append(
-                    f"{repo}: {branch} @ {short}"
-                    + (f"，{dirty} 项未提交改动" if dirty else "，工作区干净")
+                # 只有 fetch 真跑成功（rc=0）才说「已更新远端引用」。
+                # 认证失败 / 超时 / 路径缺失都走另一句，不冒充成功。
+                self.output.emit(
+                    f"  {repo}: 已更新远端引用" if info.get("fetch_rc") == 0
+                    else f"  {repo}: 未确认更新，详见结果"
                 )
-                self.output.emit(f"  {repo}: 已更新远端引用")
 
         except Exception as exc:
             ok = False
@@ -406,7 +508,7 @@ class CodeSyncWorker(QThread):
                     pass
 
         lines.append("")
-        lines.append("说明：本次只执行了 git fetch（更新 .git 里的远端引用），")
+        lines.append("说明：本次只尝试了 git fetch（更新 .git 里的远端引用），")
         lines.append("没有改动工作区，也没有切分支 —— 车上代码现在还是原样。")
         lines.append("")
         lines.append("如果要真正同步到上游版本，需要人工确认后单独操作：")
@@ -1290,7 +1392,7 @@ class MainWindow(QMainWindow):
             "落地段会让车前进后退、左右转向，\n"
             "并左转、右转各转一整圈做航向互校。\n\n"
             "场地要求：约 4 m × 4 m 无人无障碍。\n"
-            "（纯圆弧只需 1.8 m，但四驱同速转弯必然打滑，\n"
+            "（纯圆弧只需 1.8 m，但带差速器的四驱转弯仍会打滑，\n"
             "  实测转一圈会偏离起点 1.1~1.3 m，所以要多留空间。）\n\n"
             "放好后点「继续落地段」；不需要则点「跳过」。"
         )
@@ -1331,10 +1433,16 @@ class MainWindow(QMainWindow):
         self.verdict_label.setStyleSheet(
             f"font-size: 15px; font-weight: 600; color: {color};"
         )
-        self.verdict_label.setText(f"判定：{self.report.verdict}")
+        self.verdict_label.setText(
+            f"判定：{self.report.verdict}"
+            f"（依据：{self.report.verdict_basis}）"
+        )
 
     def _on_finished(self, report: Report, record_dir: str) -> None:
         self.report = report
+        # 初测快照：界面拿到报告那一刻就深拷贝一份，之后的清理后复检
+        # 只能追加、不能改写初测（审查 P1-11）。
+        report.snapshot_initial()
 
         # 以报告为准回填所有卡片。
         for result in report.results:
@@ -1596,34 +1704,103 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self._log(f"⚠ 写 raw.log 失败：{type(exc).__name__}: {exc}")
 
-        # 用清理后重算的第 11 项结果刷新卡片与报告，
-        # 否则用户清完了、卡片还停在「建议清理」。
-        check = data.get("check")
+        # 用清理后重算的第 11 项刷新卡片，**不覆写**报告里的初测项。
+        #
+        # 2026-11-19 审查 P1-11：原来这里是 `self.report.results[i] = check`，
+        # 初测的 WARN 直接消失，复检的 PASS 冒充自动判定，清理动作也没写进
+        # `cleanup_declaration`。AGENTS.md 要求「报告应保留原始自动判定，
+        # 人工复核结果单独记录，不能覆盖原始事实」。现在走
+        # Report.record_recheck：初测留在 results，复检追加进 rechecks，
+        # 两边用 recheck_of / superseded_by 互相标注，判定依据由
+        # verdict_basis 明写。
+        check, note = self._apply_cleanup_recheck(data)
         if check is not None:
-            card = self.cards.get(check.number)
-            if card is not None:
-                card.set_result(check.status, check.summary)
-            if self.report is not None:
-                for i, old_item in enumerate(self.report.results):
-                    if old_item.number == check.number:
-                        self.report.results[i] = check
-                        break
-                # 判定可能从「告警」变回「可交付」，一并刷新
-                self._paint_verdict()
-                # 磁盘上的 report.md / report.html 也要重渲染 ——
-                # 那是交付物，不重写的话文件里还是清理前的 WARN。
-                if self.record_dir is not None:
-                    try:
-                        render(self.report, self.record_dir)
-                        self._log("报告已重新生成（含第 "
-                                  f"{check.number} 项最新结果）")
-                    except Exception as exc:
-                        self._log(f"⚠ 报告重生成失败：{type(exc).__name__}: {exc}")
-            message += f"\n\n第 {check.number} 项已重新检测：" \
-                       f"{check.status.value.upper()} — {check.summary}"
+            message += (f"\n\n第 {check.number} 项已重新检测（清理后复检）："
+                        f"{check.status.value.upper()} — {check.summary}")
+            message += "\n初测结果已保留在报告中，复检单独记录（不覆盖原始判定）。"
+            if note:
+                message += f"\n判定依据：{note}"
             if data.get("rerun_error"):
                 message += f"\n（重算失败：{data['rerun_error']}）"
-            self._log(f"第 {check.number} 项已刷新：{check.status.value.upper()}")
+            self._log(f"第 {check.number} 项复检完成："
+                      f"{check.status.value.upper()}（初测判定保留）")
 
         QMessageBox.information(self, "清理完成", message)
+
+    def _apply_cleanup_recheck(self, data: dict):
+        """把清理后复检写进卡片与报告，返回 (check, 判定依据说明)。
+
+        单独抽出来是为了让测试能直接跑这条路径 —— 它才是审查 P1-11
+        真正关心的地方（初测保留、复检追加、清理声明、判定依据可追溯），
+        而不是外面那个消息框。
+        """
+        check = data.get("check")
+        if check is None:
+            return None, ""
+
+        card = self.cards.get(check.number)
+        if card is not None:
+            card.set_result(check.status, check.summary)
+
+        basis = ""
+        if self.report is not None:
+            self.report.record_recheck(
+                check,
+                cleanup=self._cleanup_sentence(data),
+                use_as_evidence=True,
+            )
+            basis = self.report.verdict_basis
+            # 判定可能从「告警」变回「可交付」，一并刷新
+            self._paint_verdict()
+            # 磁盘上的 report.md / report.html 也要重渲染 ——
+            # 那是交付物，不重写的话文件里还是清理前的 WARN。
+            if self.record_dir is not None:
+                try:
+                    render(self.report, self.record_dir)
+                    self._log("报告已重新生成（保留初测判定，追加第 "
+                              f"{check.number} 项清理后复检）")
+                    self._write_recheck_log(check)
+                except Exception as exc:
+                    self._log(f"⚠ 报告重生成失败：{type(exc).__name__}: {exc}")
+        return check, basis
+
+    @staticmethod
+    def _cleanup_sentence(data: dict) -> str:
+        """把 CleanupWorker 的计数拼成一句可写进报告的清理声明。"""
+        parts = [
+            f"ROS 日志 {data.get('logs_before_mb')} MB → "
+            f"{data.get('logs_after_mb')} MB"
+            f"（{data.get('logs_after_dirs')} 个条目）",
+            f"bash_history {data.get('hist_before')} → "
+            f"{data.get('hist_after')} 行"
+            + ("（按配置保留）" if data.get("kept_history") else ""),
+            ".viminfo 已删除" if data.get("vim_after") == 0 else ".viminfo 仍在",
+        ]
+        return "；".join(parts)
+
+    def _write_recheck_log(self, check: CheckResult) -> None:
+        """在报告目录留一份 recheck.log，给复检留独立出处。"""
+        if self.record_dir is None or self.report is None:
+            return
+        try:
+            lines = [f"# 清理后复检 {check.recheck_at}", ""]
+            lines.append(f"recheck_of = {check.recheck_of}")
+            lines.append(f"initial_status = {self._initial_status(check.number)}")
+            lines.append(f"recheck_status = {check.status.value}")
+            lines.append(f"verdict_basis = {self.report.verdict_basis}")
+            lines.append(f"cleanup_declaration = {self.report.cleanup_declaration}")
+            (self.record_dir / "recheck.log").write_text(
+                "\n".join(lines) + "\n", encoding="utf-8")
+        except Exception as exc:
+            self._log(f"⚠ 写 recheck.log 失败：{type(exc).__name__}: {exc}")
+
+    def _initial_status(self, number: int) -> str:
+        """初测里第 number 项的状态（取快照，没有就取 results）。"""
+        if self.report is None:
+            return ""
+        source = self.report.initial_results or self.report.results
+        for item in source:
+            if item.number == number:
+                return item.status.value
+        return ""
 

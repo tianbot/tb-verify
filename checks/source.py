@@ -27,6 +27,26 @@ fetch 本身是安全的（只写 .git，不动工作区，也不影响运行中
 「未推送」判 FAIL 而不是 WARN，因为它比「落后」更严重：落后还能 fetch 补回来，
 未推送的分支**换一台车就复现不出来**。出厂检查要保证可复现，所以这是硬伤。
 
+## 「读不到」不能当成「已确认等价」（2026-12-10 P1-9 审查）
+
+`known_divergences` 的判定要拿两边的 commit 清单跟白名单比。旧实现里
+`_short_shas` 把 `res.stdout` 直接 split 成集合 —— SSH 断、git 报错、
+`cd` 失败时 stdout 是空的，于是两次失败的 rev-list 都变成 `set()`，
+差集也为空，本项就得出「两边清单外没有提交 → 已确认内容等价」。
+
+同一个坑本仓库已经踩过五次（见 HANDOFF：「读不到 ≠ 没问题」）。
+现在 `_full_shas` 返回三态：
+
+| 返回值 | 含义 | 本项怎么用 |
+| --- | --- | --- |
+| `set()` | 读到了，这个范围确实没有提交 | 参与白名单比对 |
+| 非空集合 | 读到了这些提交 | 参与白名单比对 |
+| `None` | **读不到**（SSH/git/解析/cd 失败） | 禁止判等价，降级 WARN 并写明原因 |
+
+比对用完整 40 位 sha（`--no-abbrev-commit`）：7 位缩写有碰撞风险，
+且 `--abbrev=7` 只是「至少 7 位」，git 会按仓库规模自动加长。
+profile 里允许写短 sha，比对时按前缀**唯一**匹配。
+
 ## 为什么所有路径都经 shquote
 
 `branch` / `remote` 来自车上 git 的输出，而 git 的分支名规则允许 `;` `$` `&` `|`
@@ -53,6 +73,20 @@ _UNKNOWN = "读取失败"
 
 # ls-remote 的 SHA 行：<40 位十六进制>\t<ref>
 _SHA_LINE = re.compile(r"^([0-9a-f]{7,40})\s+(\S+)")
+
+# rev-list 输出的一行：完整 40 位十六进制
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+# known_divergences 白名单里允许写的 sha：7~40 位十六进制
+_WHITELIST_SHA = re.compile(r"[0-9a-f]{7,40}")
+# 与脚本里 `cd ... || exit 3` 对应：目录进不去
+_EXIT_CD = 3
+
+# known_divergences 的三种结论。`unreadable` 与 `none` 必须分开：
+# 前者是「没法判断」，后者是「判断过了，不等价」。
+_EQUIV_OK = "equivalent"
+_EQUIV_UNREADABLE = "unreadable"
+_EQUIV_NONE = "none"
+
 # 输出里出现这些词说明远端真的报错了（不是「分支不存在」）
 _FAIL_HINTS = ("fatal:", "error:", "permission denied",
                "could not read", "authentication failed")
@@ -247,18 +281,99 @@ def _count(remote_runner, path: str, rng: str) -> int:
     return _int(res.stdout)
 
 
-def _short_shas(remote_runner, path: str, rng: str) -> set:
-    """列出一个 commit 范围里的短 sha（7 位，小写）。
+def _exit_of(res) -> int:
+    """取命令退出码。替身可能只有 ok，没有 exit_code。"""
+    code = getattr(res, "exit_code", None)
+    if isinstance(code, int):
+        return code
+    return 0 if getattr(res, "ok", True) else -1
 
-    用于 known_divergences 比对：光有「领先 2 个」不够，
-    还得知道是哪 2 个，才能判断是不是已确认等价的那几个。
+
+def _full_shas(remote_runner, path: str, rng: str):
+    """列出 commit 范围里的完整 sha。返回 (集合 或 None, 读不到的原因)。
+
+    **三态，不是两态**（P1-9）：
+
+      - `None`  读不到：SSH 断、git 报错、`cd` 失败、输出格式不认识
+      - `set()` 读到了，这个范围确实没有提交
+
+    旧实现（`_short_shas`）两个都返回空集合，于是两次失败的 rev-list
+    让白名单差集为空 → 判「已确认内容等价」。这就是本仓库反复踩过的
+    「读不到 ≠ 没问题」。
+
+    为什么要单独识别 `cd` 失败：脚本写成 `cd ... || exit 3`，此时
+    `echo RC=$?` 根本没执行，输出为空；只看「有没有 RC 行」会把它
+    和 SSH 掉线混在一起，而这两种故障的排查方向完全不同
+    （前者查 profile 的 ros.workspace，后者查网络/凭据）。
+
+    为什么用完整 40 位 sha：7 位缩写有碰撞风险，而且 `--abbrev=7`
+    只是下限，git 会按仓库规模自动加长 —— 拿「7 位白名单」去比一个
+    可能返回 8~12 位的输出，本身就是格式没锁死的设计。
     """
     res = remote_runner.run(
-        "cd " + _remote_path(path) + " 2>/dev/null && "
-        f"git rev-list --abbrev-commit --abbrev=7 {rng} 2>/dev/null",
+        "cd " + _remote_path(path) + " 2>/dev/null || exit 3\n"
+        f"git rev-list --no-abbrev-commit {rng} 2>/dev/null\n"
+        "echo RC=$?",
         timeout=20, record=False,
     )
-    return {ln.strip().lower() for ln in (res.stdout or "").splitlines() if ln.strip()}
+    code = _exit_of(res)
+    if code == _EXIT_CD:
+        return None, f"进不去 {path}（cd 失败，exit {_EXIT_CD}）"
+    if not getattr(res, "ok", False):
+        return None, f"git rev-list 执行失败（SSH/远端异常，exit={code}）"
+
+    lines = (res.stdout or "").splitlines()
+    tail = lines[-1].strip() if lines else ""
+    match = re.fullmatch(r"RC=(\d+)", tail)
+    if not match:
+        # 脚本最后一行固定是 `echo RC=$?`。没有它说明远端执行没走到那里。
+        return None, "git rev-list 未返回退出码（远端执行中断）"
+    rc = int(match.group(1))
+    if rc != 0:
+        # rev-list 对坏范围返回 128；git 不存在时 127。两者都是「读不到」。
+        return None, f"git rev-list {rng} 失败（exit {rc}）"
+
+    shas = set()
+    for line in lines[:-1]:
+        sha = line.strip().lower()
+        # 空行、`HEAD`、非十六进制一律视为「读不到」：宁可报 WARN，
+        # 也不能把不认识的东西当成「没有提交」。
+        if not _SHA40.fullmatch(sha):
+            return None, (f"rev-list 输出无法解析（{sha[:24]!r} "
+                          "不是 40 位十六进制 sha）")
+        shas.add(sha)
+    return shas, ""
+
+
+def _match_allowed(shas: set, allowed) -> set:
+    """返回 shas 里在白名单中找不到对应项的那些。
+
+    白名单允许写短 sha（profile 里现有写法是 7 位），而 observed 端永远是
+    完整 40 位，所以用前缀匹配。但前缀匹配有碰撞风险，三条规则都是向
+    「不认」侧倒：
+
+      1. 写满 40 位时只接受精确相等
+      2. 短前缀在本范围里**恰好命中一个**提交才算匹配
+      3. 一个短前缀同时命中多个提交 → 全部算清单外（WARN），不猜
+
+    格式非法的白名单项（比如误写 `HEAD`）不匹配任何提交，由调用方
+    单独归到「配置不可核验」。
+    """
+    valid = [a for a in allowed if _WHITELIST_SHA.fullmatch(a)]
+    exact = {a for a in valid if len(a) == 40}
+    short = [a for a in valid if len(a) < 40]
+    # 每个短前缀在本范围里命中几个提交。命中多个说明这个前缀没有区分力。
+    hits = {a: [s for s in shas if s.startswith(a)] for a in short}
+
+    extras = set()
+    for sha in shas:
+        if sha in exact:
+            continue
+        matched = [a for a in short if sha in hits[a]]
+        if len(matched) == 1 and len(hits[matched[0]]) == 1:
+            continue
+        extras.add(sha)
+    return extras
 
 
 def _compare(remote_runner, path: str, head: str, remote_sha: str):
@@ -301,39 +416,65 @@ def _check_known_divergence(remote_runner, path: str, head: str,
                             remote_sha: str, rel: str, declared):
     """检查这次分叉是否就是配置里声明过的「等价分叉」。
 
-    命中条件（全部满足才返回说明文字，否则返回 None）：
+    命中条件（全部满足才返回 `_EQUIV_OK` + 说明文字）：
       1. 配置里声明了这个仓库
-      2. 本地领先的提交 ⊆ local_commits
-      3. 远端领先的提交 ⊆ remote_commits
+      2. 两侧 rev-list **都读成功**（任一读不到 → `_EQUIV_UNREADABLE`）
+      3. 本地领先的提交 ⊆ local_commits
+      4. 远端领先的提交 ⊆ remote_commits
 
-    第 2/3 条是关键：任何一边多出新提交就不算命中 ——
+    第 3/4 条是关键：任何一边多出新提交就不算命中 ——
     那说明真的变了（上游有新功能、或本地有新改动），必须报出来。
 
+    第 2 条是 P1-9 补的：读不到时**没有**任何证据支持「等价」，
+    调用方必须降级 WARN，而不是把空集合当成「清单外没有提交」。
+
+    返回 `(结论, 文字)`，结论 ∈ `_EQUIV_OK` / `_EQUIV_UNREADABLE` / `_EQUIV_NONE`。
     `rel` 是 _compare 的结论（领先/落后/分叉），只用来说明今天的实际关系。
     """
     if not declared:
-        return None
+        return _EQUIV_NONE, ""
     # R17-6：与 _compare 保持一致，拼进 rev-list 前先过 SHA 白名单。
     # `head` 来自 `git rev-parse HEAD`，理论上一定是 SHA，
     # 但同一文件里两种标准并存，下一次改动很容易踩到。
     head = _known_head(head)
     remote_sha = _known_head(remote_sha)
     if not head or not remote_sha:
-        return None
+        return _EQUIV_NONE, ""
     allowed_local = declared.get("local_commits") or set()
     allowed_remote = declared.get("remote_commits") or set()
     if not allowed_local and not allowed_remote:
-        return None
+        return _EQUIV_NONE, ""
+
+    # 白名单里写了不合法的 sha：配置本身不可核验，不能当作「没有这条声明」。
+    # 否则写错一个 `HEAD` 就会让本仓库悄悄退回旧行为。
+    for label, entries in (("local_commits", allowed_local),
+                           ("remote_commits", allowed_remote)):
+        bad = [a for a in entries if not _WHITELIST_SHA.fullmatch(a)]
+        if bad:
+            return _EQUIV_UNREADABLE, (
+                f"known_divergences.{label} 里有非法 sha："
+                + "、".join(sorted(bad)[:3]))
 
     # 本地领先的（远端有、本地没合并的部分不看这里）
-    local_only = _short_shas(remote_runner, path, f"{remote_sha}..{head}")
-    remote_only = _short_shas(remote_runner, path, f"{head}..{remote_sha}")
+    local_only, err_local = _full_shas(remote_runner, path,
+                                       f"{remote_sha}..{head}")
+    remote_only, err_remote = _full_shas(remote_runner, path,
+                                         f"{head}..{remote_sha}")
 
-    extra_local = local_only - allowed_local
-    extra_remote = remote_only - allowed_remote
+    # 任一侧读不到 → 没有资格判等价。两边都列出来，理由写具体；
+    # 去重是为了不让「两侧同一种故障」在 note 里重复两遍。
+    reasons = []
+    for excuse in (err_local, err_remote):
+        if excuse and excuse not in reasons:
+            reasons.append(excuse)
+    if local_only is None or remote_only is None:
+        return _EQUIV_UNREADABLE, "；".join(reasons) or "两侧提交清单读不到"
+
+    extra_local = _match_allowed(local_only, allowed_local)
+    extra_remote = _match_allowed(remote_only, allowed_remote)
     if extra_local or extra_remote:
         # 有清单外的提交，不认
-        return None
+        return _EQUIV_NONE, ""
 
     reason = declared.get("reason") or "已确认内容等价"
     when = declared.get("verified_at") or ""
@@ -341,11 +482,11 @@ def _check_known_divergence(remote_runner, path: str, head: str,
     if when:
         parts.append(f"核对于 {when}")
     if local_only:
-        parts.append("本地领先 " + ", ".join(sorted(local_only)))
+        parts.append("本地领先 " + ", ".join(sorted(s[:7] for s in local_only)))
     if remote_only:
-        parts.append("远端领先 " + ", ".join(sorted(remote_only)))
+        parts.append("远端领先 " + ", ".join(sorted(s[:7] for s in remote_only)))
     parts.append("两边清单外的提交出现时会重新报 WARN")
-    return "；".join(parts)
+    return _EQUIV_OK, "；".join(parts)
 
 
 def run(ctx) -> CheckResult:
@@ -503,18 +644,29 @@ def run(ctx) -> CheckResult:
         base_note = f"比对 {remote}/{ubranch} @ {remote_sha[:8]}{tail}"
 
         # 先看是不是已确认等价的分叉 —— 命中就只记一行，不重复
-        known = None
+        equiv, known = _EQUIV_NONE, ""
         if rel != _SYNC:
-            known = _check_known_divergence(
+            equiv, known = _check_known_divergence(
                 r, path, head, remote_sha, rel,
                 getattr(ctx.profile.ros, "known_divergences", {}).get(repo))
 
-        if known:
+        if equiv == _EQUIV_OK:
             result.add(f"{repo} 相对远端", f"已确认等价分叉（{shown}）",
                        expected=_SYNC,
                        note=f"{known}。{base_note}")
             declared_equiv.append(
                 f"{repo}（{rel} {cnt} 个提交）" if cnt else repo)
+            continue
+
+        if equiv == _EQUIV_UNREADABLE:
+            # P1-9：读不到 ≠ 已确认等价。没有两侧的提交清单，就没有
+            # 任何证据说「清单外没有提交」；这里必须降级 WARN 并写明原因。
+            result.add(f"{repo} 相对远端", f"{shown}（分叉内容无法比对）",
+                       expected=_SYNC,
+                       note=(f"无法比对（git/SSH 失败）：{known}。"
+                             f"已声明的等价分叉需要两侧提交清单才能核验，"
+                             f"本次没有取得，不能判等价。{base_note}"))
+            unresolved.append(f"{repo}（{rel}，分叉内容无法比对）")
             continue
 
         result.add(f"{repo} 相对远端", shown, expected=_SYNC, note=base_note)
@@ -597,8 +749,9 @@ def run(ctx) -> CheckResult:
                 "「已声明的本地分支」= 交付镜像自带的改动，已在 profile 里登记；\n"
                 "它不可从远端复现，所以仍要人工看一眼，但不算失败。\n"
                 "「落后」= 车上代码比远端旧，可能缺修复；「领先」= 含远端没有的"
-                "提交；「无法比对」= 远端不可达、无权限或 detached HEAD，\n"
-                "与车况无关。\n"
+                "提交；「无法比对」= 远端不可达、无权限、detached HEAD，\n"
+                "或已声明等价分叉的提交清单读不到（git/SSH 失败）——\n"
+                "读不到不等于等价，需先修好连接再复核。\n"
                 "未提交改动不影响车能不能跑，影响的是买家拿到的代码版本。\n"
                 "本项用 git ls-remote 只读比对，没有执行 fetch/pull，"
                 "车上的工作区与正在运行的节点都不受影响。"

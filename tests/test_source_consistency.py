@@ -18,6 +18,9 @@ Round 14 审查又指出三处：
 4. 多仓库时各类问题都要出现在 summary 里，不互相覆盖
 5. 全过程只读 —— 不允许出现 fetch / pull / checkout / reset
 6. 路径与分支名经 shquote，且 `~/` 必须能展开
+7. P1-9：`known_divergences` 的两侧提交清单读不到时**不能**判「已确认
+   内容等价」—— 旧实现把失败的 rev-list（stdout 空）当成空集合，
+   于是两次失败 = 差集为空 = 等价。读不到要降级 WARN 并写明原因。
 """
 
 from __future__ import annotations
@@ -38,10 +41,13 @@ HEAD_B = "b" * 40
 
 
 class _Result:
-    def __init__(self, stdout="", ok=True):
+    def __init__(self, stdout="", ok=True, exit_code=None, stderr=""):
         self.stdout = stdout
-        self.stderr = ""
+        self.stderr = stderr
         self.ok = ok
+        # None = 「替身不模拟退出码」，_exit_of 会退回看 ok。
+        # 真实 CommandResult 永远带 int，两种都要能工作。
+        self.exit_code = exit_code if exit_code is not None else (0 if ok else -1)
 
 
 class _ScriptedRemote:
@@ -66,11 +72,13 @@ class _ScriptedRemote:
 class _Ctx:
     """最小 profile 替身：只有本项用到的字段。"""
 
-    def __init__(self, remote, repos, workspace="~/ws", allowed=None):
+    def __init__(self, remote, repos, workspace="~/ws", allowed=None,
+                 divergences=None):
         self.profile = type("P", (), {
             "ros": type("R", (), {"repos": list(repos),
                                   "workspace": workspace,
-                                  "allowed_local_branches": dict(allowed or {})})(),
+                                  "allowed_local_branches": dict(allowed or {}),
+                                  "known_divergences": dict(divergences or {})})(),
         })()
         self.remote = remote
 
@@ -102,10 +110,11 @@ _PROBE = "git status --short"      # _probe_script 里唯一可辨识的片段
 
 
 def _run(table, local=_LOCAL_OK, repos=("tianracer",), workspace="~/ws",
-         allowed=None):
+         allowed=None, divergences=None):
     remote = _ScriptedRemote([(_PROBE, _Result(local))] + list(table))
     res = source_check.run(
-        _Ctx(remote, repos=repos, workspace=workspace, allowed=allowed))
+        _Ctx(remote, repos=repos, workspace=workspace, allowed=allowed,
+             divergences=divergences))
     return res, remote
 
 
@@ -856,3 +865,286 @@ class TestRefspecFiltering:
             ("git ls-remote", _Result(HEAD_B + "\trefs/heads/feature-x\n")),
         ])
         assert "未推送" in res.summary, res.summary
+
+
+# ---------------------------------------------------------------------------
+# P1-9：「读不到」不能当成「已确认等价」
+# ---------------------------------------------------------------------------
+
+# 两侧各一个提交，且都在白名单里 —— 这是**真正**的「已确认等价」。
+SHA_LOCAL = "1" * 40
+SHA_REMOTE = "2" * 40
+DECLARED_OK = {
+    "tianracer": {
+        "reason": "本地与上游实现同一修复",
+        "verified_at": "2026-12-01",
+        "local_commits": {SHA_LOCAL},
+        "remote_commits": {SHA_REMOTE},
+    },
+}
+
+
+def _diverged(local_pair, remote_pair):
+    """分叉场景的公共脚本。两个参数都是 `(needle, _Result)`，原样插入。
+
+    每个调用点自己写完整 needle（带上各自的 rev-list 范围）：
+    两次调用的命令里都有 `rev-list`，若用笼统的 `("rev-list", ...)`，
+    按子串顺序消费会把本地差集的结果喂给远端差集，测试就会在
+    错误的前提下变绿 —— 这是本组测试本身最容易出的 bug。
+    """
+    return [
+        ("git remote get-url", _Result(_URL_OK)),
+        ("git ls-remote", _Result(HEAD_B + "\trefs/heads/feature\n")),
+        ("cat-file", _Result("RC=0\n")),
+        ("merge-base", _Result("RC=1\n")),   # b 不是 a 的祖先
+        ("merge-base", _Result("RC=1\n")),   # a 也不是 b 的祖先 → 分叉
+        (f"rev-list --count {HEAD_B}..{HEAD_A}", _Result("1\n")),
+        local_pair,
+        remote_pair,
+    ]
+
+
+def _equiv_rows(result):
+    """取「相对远端」这一行的 (值, note)。"""
+    for m in result.measurements:
+        if m.name.endswith("相对远端"):
+            return str(m.value), m.note or ""
+    raise AssertionError(f"没有相对远端的记录：{result.measurements}")
+
+
+class TestReadFailureIsNotEquivalence:
+    """P1-9：rev-list 失败时绝不能得出「已确认内容等价」。
+
+    旧实现把 `res.stdout` 直接 split 成集合。SSH/git 失败时 stdout 为空，
+    两个失败的 rev-list 都变成 `set()`，白名单差集也为空，于是本项
+    判「已确认内容等价」—— 而实际上一份提交清单都没读到。
+    这是仓库反复踩过的「读不到 ≠ 没问题」（HANDOFF 记录了五次）。
+    """
+
+    def test_both_sides_failing_is_not_equivalence(self):
+        """两个 rev-list 都失败（stdout 空、ok=False）→ WARN，不是等价。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result("", ok=False, exit_code=-1)),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result("", ok=False, exit_code=-1)),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, note = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert res.status is Status.WARN, res.summary
+        assert "无法比对" in note, note
+        # 理由要能指导排查，而不是一句泛泛的「失败」
+        assert "git/SSH" in note or "SSH" in note or "rev-list" in note, note
+
+    def test_one_side_failing_is_not_equivalence(self):
+        """一边成功一边失败 → 仍不能判等价（只有一半证据）。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(SHA_LOCAL + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result("", ok=False, exit_code=-1)),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, note = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert res.status is Status.WARN, res.summary
+        assert "无法比对" in note, note
+
+    def test_cd_failure_is_recognised_separately(self):
+        """`cd` 失败（exit 3）不能和 SSH 掉线混为一谈。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result("", ok=False, exit_code=3)),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result("", ok=False, exit_code=3)),
+            ),
+            divergences=DECLARED_OK,
+        )
+        _, note = _equiv_rows(res)
+        assert "cd 失败" in note, note
+
+    def test_nonzero_rev_list_exit_code_is_unreadable(self):
+        """命令跑完了但 rev-list 返回 128（坏范围/仓库损坏）→ 读不到。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result("RC=128\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result("RC=128\n")),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, note = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert res.status is Status.WARN, res.summary
+        assert "128" in note, note
+
+    def test_missing_rc_marker_is_unreadable(self):
+        """输出里没有 `RC=` 标记 → 远端没跑到那里，按读不到处理。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result("")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result("")),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, _ = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert res.status is Status.WARN, res.summary
+
+    def test_malformed_sha_is_unreadable(self):
+        """返回的不是 40 位十六进制（`HEAD`、空行、非十六进制）→ 读不到。
+
+        旧实现会把它当成一个「清单外的提交」—— 虽然也不等价，但理由错了；
+        更糟的是若输出里只有空行，旧实现得到空集合，就直接判等价了。
+        """
+        for bad in ("HEAD\nRC=0\n", "\n\nRC=0\n", "zzzzzzz\nRC=0\n",
+                    "abc123g\nRC=0\n"):
+            res, _ = _run(
+                _diverged(
+                    ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                     _Result(bad)),
+                    ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                     _Result(SHA_REMOTE + "\nRC=0\n")),
+                ),
+                divergences=DECLARED_OK,
+            )
+            value, note = _equiv_rows(res)
+            assert "已确认等价" not in value, (bad, value)
+            assert res.status is Status.WARN, (bad, res.summary)
+            assert "无法解析" in note or "不是 40 位" in note, (bad, note)
+
+    def test_short_whitelist_entry_matches_full_sha(self):
+        """白名单里仍可写 7 位短 sha（profile 现有写法）—— 按前缀匹配。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(SHA_LOCAL + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result(SHA_REMOTE + "\nRC=0\n")),
+            ),
+            divergences={"tianracer": {
+                "reason": "短 sha 声明",
+                "local_commits": {SHA_LOCAL[:7]},
+                "remote_commits": {SHA_REMOTE[:7]},
+            }},
+        )
+        value, _ = _equiv_rows(res)
+        assert "已确认等价" in value, value
+        assert res.status is Status.PASS, res.summary
+
+    def test_invalid_whitelist_entry_is_unreadable(self):
+        """配置里写了 `HEAD` 这种非法 sha → 配置不可核验，不能判等价。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(SHA_LOCAL + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result(SHA_REMOTE + "\nRC=0\n")),
+            ),
+            divergences={"tianracer": {
+                "reason": "写错了",
+                "local_commits": {"HEAD"},
+                "remote_commits": {SHA_REMOTE},
+            }},
+        )
+        value, note = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert "非法" in note, note
+
+
+class TestEquivalenceStillWorks:
+    """回归：两侧都读成功时行为不变（不能把 P1-9 修成永远不等价）。"""
+
+    def test_both_sides_ok_and_whitelisted_is_equivalent(self):
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(SHA_LOCAL + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result(SHA_REMOTE + "\nRC=0\n")),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, note = _equiv_rows(res)
+        assert "已确认等价分叉" in value, value
+        assert "本地与上游实现同一修复" in note, note
+        assert res.status is Status.PASS, res.summary
+
+    def test_empty_ranges_on_both_sides_is_equivalent(self):
+        """两侧都成功且确实都为空（同步但被当成「非同步」的边界）——
+        没有清单外提交，应当允许等价。"""
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result("RC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result("RC=0\n")),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, _ = _equiv_rows(res)
+        assert "已确认等价" in value, value
+
+    def test_unlisted_commit_is_rejected(self):
+        """两侧都成功但有清单外提交 → 不认（仍是 WARN + 分叉）。"""
+        stranger = "3" * 40
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(SHA_LOCAL + "\n" + stranger + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result(SHA_REMOTE + "\nRC=0\n")),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, _ = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert res.status is Status.WARN, res.summary
+        assert "分叉" in res.summary, res.summary
+
+    def test_unlisted_remote_commit_is_rejected(self):
+        stranger = "4" * 40
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(SHA_LOCAL + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result(SHA_REMOTE + "\n" + stranger + "\nRC=0\n")),
+            ),
+            divergences=DECLARED_OK,
+        )
+        value, _ = _equiv_rows(res)
+        assert "已确认等价" not in value, value
+        assert res.status is Status.WARN, res.summary
+
+    def test_ambiguous_short_prefix_is_rejected(self):
+        """同一范围里两个提交共享 7 位前缀时，前缀匹配没有区分力 → 不认。
+
+        宁可报 WARN，也不能用「前缀看起来对」把不认识的提交放过去。
+        """
+        twin_a = SHA_LOCAL
+        twin_b = SHA_LOCAL[:7] + "f" * 33
+        res, _ = _run(
+            _diverged(
+                ("rev-list --no-abbrev-commit " + HEAD_B + ".." + HEAD_A,
+                 _Result(twin_a + "\n" + twin_b + "\nRC=0\n")),
+                ("rev-list --no-abbrev-commit " + HEAD_A + ".." + HEAD_B,
+                 _Result(SHA_REMOTE + "\nRC=0\n")),
+            ),
+            divergences={"tianracer": {
+                "reason": "短 sha 声明",
+                "local_commits": {SHA_LOCAL[:7]},
+                "remote_commits": {SHA_REMOTE[:7]},
+            }},
+        )
+        value, _ = _equiv_rows(res)
+        assert "已确认等价" not in value, value

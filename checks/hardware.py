@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from core.verdict import CheckResult, Status
 
-from ._util import parse_key_value
+from ._util import read_vid_pid
 
 # 读 device-tree 的辅助：`tr -d '\0'` 去掉字符串尾部的 NUL，
 # 否则比较时会带上不可见字符。
@@ -44,6 +44,23 @@ _READ_DT = (
 
 def _read_dt(r, name: str) -> str:
     return r.run(_READ_DT.format(name=name), timeout=15, record=False).stdout.strip()
+
+
+def _vid_pid_diff(actual: str, expected: str) -> str:
+    """说清 VID:PID 差在哪一段。相同返回空串。
+
+    只比 vendor 会把「换了另一颗同厂芯片」报成正常（P2-1）。
+    反过来，不区分 VID/PID 就只说「不符」，也会让人看不出到底是
+    换了厂家（接口板换了）还是同厂换了型号（PID 不同）——
+    这两种情况的排查方向不一样。
+    """
+    got_vid, _, got_pid = (actual or "").partition(":")
+    want_vid, _, want_pid = (expected or "").partition(":")
+    if got_vid == want_vid and got_pid == want_pid:
+        return ""
+    if got_vid != want_vid:
+        return f"VID {got_vid or '?'} ≠ {want_vid}"
+    return f"PID {got_pid or '?'} ≠ {want_pid}"
 
 
 def run(ctx) -> CheckResult:
@@ -90,26 +107,25 @@ def run(ctx) -> CheckResult:
         return result
 
     # ---- CP2102 只作拓扑记录，不判序列号 ----
-    vendor = baseline.get("vendor_id", "10c4")
-    model_id = baseline.get("model_id", "ea60")
-    props = r.run(
-        "udevadm info -q property -n /dev/ttyUSB0 2>&1 | "
-        "grep -E 'ID_VENDOR_ID|ID_MODEL_ID'",
-        timeout=20,
-    )
-    parsed = parse_key_value(props.stdout)
-    usb_vendor = parsed.get("ID_VENDOR_ID")
-    usb_model = parsed.get("ID_MODEL_ID")
-    result.add("底盘串口芯片", f"{usb_vendor or '?'}:{usb_model or '?'}",
-               expected=f"{vendor}:{model_id}",
+    vendor = str(baseline.get("vendor_id", "10c4")).strip().lower()
+    model_id = str(baseline.get("model_id", "ea60")).strip().lower()
+    expected = f"{vendor}:{model_id}"
+    # 与第 5/14 项共用同一套取法（checks/_util.py:read_vid_pid），
+    # 不在本文件重复一遍 udevadm + 解析。
+    actual = read_vid_pid(r, "/dev/ttyUSB0", timeout=20)
+    result.add("底盘串口芯片", actual or "读取失败",
+               expected=expected,
                note="CP2102 USB 转串口；只验证拓扑，不比对它的序列号"
                     "（同批模块的 ID_SERIAL_SHORT 全是 0001，无区分度）")
 
-    if usb_vendor and usb_vendor != vendor:
+    # 同时比 VID 与 PID。只比 vendor 时，同厂另一颗芯片（比如把 CP2102
+    # 换成 CP2105）仍会判一致，而拓扑其实已经变了。
+    diff = _vid_pid_diff(actual, expected) if actual else ""
+    if diff:
         result.status = Status.WARN
         result.summary = (
             f"{model}，序列号 {serial}；但底盘串口芯片是 "
-            f"{usb_vendor}:{usb_model}，不是预期的 CP2102"
+            f"{actual}，不是预期的 CP2102 {expected}（{diff}）"
         )
         return result
 

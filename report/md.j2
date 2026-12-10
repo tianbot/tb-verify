@@ -29,7 +29,7 @@
 | 开始时间 | {{ report.started_at }} |
 | 结束时间 | {{ report.finished_at or '—' }} |
 {% for key, value in report.environment.items() %}
-| {{ key }} | {{ value }} |
+| {{ key | mdcell }} | {{ value | mdcell }} |
 {% endfor %}
 
 ### 运行时确认的条件
@@ -49,7 +49,7 @@
 | # | 检测项 | 结果 | 摘要 |
 |---|---|---|---|
 {% for item in report.results | sort(attribute='number') %}
-| {{ item.number }} | {{ item.title }} | {{ item.status.marker }} {{ item.status.value | upper }} | {{ item.summary | replace('\n', ' ') }} |
+| {{ item.number }} | {{ item.title | mdcell }} | {{ item.status.marker }} {{ item.status.value | upper }} | {{ item.summary | mdcell }} |
 {% endfor %}
 
 **已执行项通过率**：{{ report.passed | length }} / {{ report.executed | length }}
@@ -82,7 +82,7 @@
 | 测量项 | 实测值 | 期望 | 说明 |
 |---|---|---|---|
 {% for m in item.measurements %}
-| {{ m.name }} | {{ m.display() }} | {{ m.expected or '—' }} | {{ m.note | replace('\n', ' ') or '—' }} |
+| {{ m.name | mdcell }} | {{ m.display() | mdcell }} | {{ m.expected | mdcell or '—' }} | {{ m.note | mdcell or '—' }} |
 {% endfor %}
 {% endif %}
 
@@ -113,7 +113,7 @@
 | # | 环节 | 项目 | 说明 |
 |---|---|---|---|
 {% for item in report.pending | sort(attribute='number') %}
-| {{ item.number }} | {{ phase_label(item.phase) }} | {{ item.title }} | {{ item.summary | replace('\n', ' ') }} |
+| {{ item.number }} | {{ phase_label(item.phase) }} | {{ item.title | mdcell }} | {{ item.summary | mdcell }} |
 {% endfor %}
 {% endif %}
 
@@ -123,7 +123,7 @@
 | # | 环节 | 项目 | 原因 |
 |---|---|---|---|
 {% for item in report.skipped | sort(attribute='number') %}
-| {{ item.number }} | {{ phase_label(item.phase) }} | {{ item.title }} | {{ item.summary }} |
+| {{ item.number }} | {{ phase_label(item.phase) }} | {{ item.title | mdcell }} | {{ item.summary | mdcell }} |
 {% endfor %}
 {% endif %}
 
@@ -155,6 +155,10 @@ MD 版本只能手工添加标记：
 
 ### {{ report.verdict }}
 
+{% if report.rechecks %}
+**判定依据**：{{ report.verdict_basis }}
+{% endif %}
+
 {% if report.blocking_items or report.blocking_note %}
 **阻断交付的原因{% if report.blocking_items %}（{{ report.blocking_items | length }} 项）{% endif %}**
 {% if report.blocking_note %}
@@ -164,9 +168,19 @@ MD 版本只能手工添加标记：
 | 环节 | 检测项 | 实测值 / 期望 | 问题 |
 |---|---|---|---|
 {% for f in report.blocking_items %}
-| {{ f.phase_label }} | {{ f.number }}. {{ f.title }}{% if f.fatal %}（致命）{% endif %} | {{ f.values_text | join('；') or '—' }} | {{ f.reason }}：{{ f.summary | replace('\n', ' ') }} |
+| {{ f.phase_label }} | {{ f.number }}. {{ f.title | mdcell }}{% if f.fatal %}（致命）{% endif %} | {{ f.values_text | join('；') | mdcell or '—' }} | {{ f.reason | mdcell }}：{{ f.summary | mdcell }} |
 {% endfor %}
 {% endif %}
+{% endif %}
+
+{% if report.recheck_summary %}
+**清理后复检对照**（初测判定保留，复检单独记录）
+
+| 环节 | 检测项 | 初测 | 复检 | 复检时间 | 是否用作判定依据 |
+|---|---|---|---|---|---|
+{% for r in report.recheck_summary %}
+| — | {{ r.number }}. {{ r.title | mdcell }} | {{ r.initial_status | upper }}{% if r.initial_disposition %}（{{ r.initial_disposition | mdcell }}）{% endif %} | {{ r.recheck_status | upper }} | {{ r.recheck_at }} | {{ '是' if r.is_evidence else '否' }} |
+{% endfor %}
 {% endif %}
 
 {% if report.warned %}

@@ -24,11 +24,13 @@
 from __future__ import annotations
 
 import copy
+import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .paths import resource_path
+from .ssh import shquote
 
 # 检测阶段。顺序即依赖：static 不需要 ROS，runtime 需要 bringup，
 # motion 需要人确认安全。
@@ -37,6 +39,22 @@ PHASES = ("static", "runtime", "motion")
 
 class ProfileError(Exception):
     """profile 配置有问题。消息必须能让人直接定位到哪个文件的哪个字段。"""
+
+
+# `tap.log_dir` 允许的根目录。
+#
+# 为什么要有白名单：`core/runner.py` 在每次检测开始前会对这个目录执行
+# `rm -rf`（清掉上次采集的残留，否则第 12 项会把旧数据当本次结果）。
+# 而 log_dir 完全来自 profile，现场改配置时写错一个字符就能删掉别的东西。
+# 只限到临时目录，是因为采集产物有 `max_log_mb` 上限、本身就是垃圾；
+# 真要改位置，改这份白名单 —— 改动会经过审查。
+TAP_DIR_ALLOWED_ROOTS = ("/tmp", "/var/tmp")
+
+# 会话 token 的合法字符集。`session_dir()` 拼出来的目录名会进 `rm -rf`，
+# 只放行这些字符就没有 `..` / `/` / 空白可以夹带。
+_SESSION_TOKEN_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
 
 
 @dataclass
@@ -63,10 +81,65 @@ class TapConfig:
     # 用 TIANBOT_ 前缀而不是产品的 TIANRACER_：tianbot_core 服务多种车型，
     # 录音是它的通用能力，不该绑在某个产品前缀上。
     dir_env: str = "TIANBOT_TAP_DIR"
+    # 本轮采集的会话 token。auto 模式下由 runner 每轮生成，
+    # 车端日志写在 <log_dir>/session-<token>；attach 模式下留空 ——
+    # 目录归用户自己的进程所有，本轮只读，不写不删。
+    session_token: str = ""
+
+    def session_dir(self, token: str) -> str:
+        """本轮独占的采集目录：<log_dir>/session-<token>。
+
+        为什么要子目录：runner 每轮开始要清一次旧数据（否则第 12 项会把
+        上次残留当本次结果判 PASS）。直接 `rm -rf <log_dir>` 会连**用户自己**
+        在该目录下起的进程一起删掉 —— attach 模式下运行中的录音进程会继续
+        往已解除链接的 fd 写，本轮证据永远读不出来（PR5 审查 P0-1）。
+        改成本轮独占子目录后，只删这一份，父目录不动。
+
+        token 必须非空：空 token 会退化成 `<log_dir>/session-`，
+        可能撞上别人的目录，所以这里直接拒绝。
+        """
+        token = str(token or "").strip()
+        if not token:
+            raise ValueError("session_dir 需要非空的会话 token")
+        return f"{self.log_dir.rstrip('/')}/session-{token}"
+
+    @property
+    def active_dir(self) -> str:
+        """本轮实际读写的目录。
+
+        有 token 用会话子目录，没有就退回 log_dir（attach 模式，
+        以及还没建立会话的静态工具如 tools/tap_probe.py）。
+        """
+        if not self.session_token:
+            return self.log_dir
+        return self.verified_session_dir(self.session_token) or self.log_dir
+
+    def verified_session_dir(self, token: str) -> str:
+        """本轮独占目录，且校验过归属。任何可疑形态返回空串。
+
+        调用方拿到空串就**不能删**。这是 `rm -rf` 前的最后一道闸：
+        token 只允许字母数字与 `_-`，目录名必须恰好是 `session-<token>`，
+        父目录必须恰好是 `log_dir` —— 三条任一不满足就不给路径，
+        防止拼接出来的东西把删除范围指到父目录或更外面。
+        """
+        token = str(token or "").strip()
+        if not token or any(ch not in _SESSION_TOKEN_CHARS for ch in token):
+            return ""
+        path = posixpath.normpath(self.session_dir(token))
+        parent = posixpath.normpath(self.log_dir.rstrip("/") or "/")
+        if posixpath.dirname(path) != parent:
+            return ""
+        if posixpath.basename(path) != f"session-{token}":
+            return ""
+        return path
 
     def log_path(self, name: str) -> str:
-        """某个方向的日志绝对路径。"""
-        return f"{self.log_dir.rstrip('/')}/{name}"
+        """某个方向的日志绝对路径。
+
+        必须走 active_dir：写（车端补丁）和读（checks/protocol.py）
+        指向同一个目录，否则第 12 项永远读不到本轮数据。
+        """
+        return f"{self.active_dir.rstrip('/')}/{name}"
 
 
 @dataclass
@@ -238,7 +311,14 @@ class Profile:
         # 会让那一项报「变量被改过」的假告警。
         tap = getattr(self.ros, "tap", None)
         if tap is not None and tap.enabled and tap.dir_env:
-            parts.append(f"export {tap.dir_env}={tap.log_dir}")
+            # 导出的是**本轮会话目录**（有 token 时），不是父目录：
+            # 车端补丁按它写，第 12 项按同一个值读，两边必须一致。
+            #
+            # 值必须加引号：log_dir 允许含空格（`/tmp/my tap`），
+            # 裸拼会让 shell 把它当两个词 —— 车端只拿到 `/tmp/my`，
+            # 补丁写到不存在的地方，而第 12 项拿着完整路径去读必然落空。
+            # 这个缺口是 PR5 P1-3 的尾巴（"合法的含空格路径无法端到端工作"）。
+            parts.append(f"export {tap.dir_env}={shquote(tap.active_dir)}")
         return "; ".join(parts) + "; "
 
     def baseline_section(self, key: str) -> Dict[str, Any]:
@@ -414,6 +494,29 @@ def _build_tap(raw: Any, where: str) -> TapConfig:
         raise ProfileError(
             f"{where} 的 tap.log_dir 应为绝对路径，实际是 {log_dir!r}"
         )
+
+    # runner.py 会对 log_dir 执行 rm -rf。只校验「绝对路径」远远不够：
+    # 实测（PR5 审查 P0-1）"/"、"/etc"、"/usr"、"/home/sunrise" 全部通过，
+    # 而 "/tmp/../home" 会被 shell 解析成家目录。一个 profile 写错就能删
+    # 任意可写目录。所以这里做两件事：
+    #   1) 先规范化，消掉 ".." 与重复斜杠 —— 必须用规范化后的值做后续
+    #      判断和返回，否则判断的和删除的不是同一个路径；
+    #   2) 要求落在临时目录之下、且不等于挂载点本身（删掉 /tmp 本身会
+    #      连累系统上所有程序的临时文件）。
+    norm = posixpath.normpath(log_dir)
+    # POSIX 允许双斜杠开头（实现定义），normpath 会原样保留，先归一。
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+
+    root = next((r for r in TAP_DIR_ALLOWED_ROOTS
+                 if norm == r or norm.startswith(r + "/")), None)
+    if root is None or norm == root:
+        raise ProfileError(
+            f"{where} 的 tap.log_dir 必须是 {' / '.join(TAP_DIR_ALLOWED_ROOTS)} "
+            f"之下的一级子目录（不要用挂载点本身），实际是 {log_dir!r}"
+            f"（规范化为 {norm!r}）—— 该路径会被 rm -rf，必须限制在临时目录内"
+        )
+    log_dir = norm
 
     return TapConfig(
         enabled=enabled,

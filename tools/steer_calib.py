@@ -257,7 +257,10 @@ def main():
                         continue
                     sw = space.get("sweep") or {}
                     ann = sw.get("annulus") or {}
-                    mark = "✅" if sw.get("verdict") == "safe" else "❌"
+                    # 三态标记：unknown 不是“没障碍”，是“没测到”，
+                    # 用 ❌ 会让人误以为是「场不够」。
+                    mark = {"safe": "✅", "unknown": "❓"}.get(
+                        sw.get("verdict"), "❌")
                     print(f"{angle:7.2f} {math.degrees(angle):7.2f} {side:>6} "
                           f"{ann.get('inner_m')}~{ann.get('outer_m'):<8} "
                           f"{ann.get('sweep_deg'):>6}° {mark} {sw.get('verdict'):>7} "
@@ -292,8 +295,19 @@ def main():
                           f"(环内障碍 {sweep.get('conflict_m')} / 余量 {sweep.get('margin_m')} m)",
                           flush=True)
                     if sweep.get("verdict") != "safe":
-                        print("    ⚠ 空间不足，跳过本组（不硬跑）", flush=True)
-                        rows.append({"ok": False, "reason": "insufficient_space",
+                        # 必须区分「空间不够」与「根本没测到」。前者是场地问题，
+                        # 后者是雷达/话题问题 —— 处理方式完全不同，不能用同一句话，
+                        # reason 也不能用同一个值（下游会拿它做统计/重试判断）。
+                        unmeasured = sweep.get("verdict") == "unknown"
+                        if unmeasured:
+                            why = ("雷达没有有效测距点，无法判断空间"
+                                   "（不是“空间够”）")
+                            skip_reason = "space_unknown"
+                        else:
+                            why = "空间不足"
+                            skip_reason = "insufficient_space"
+                        print(f"    ⚠ {why}，跳过本组（不硬跑）", flush=True)
+                        rows.append({"ok": False, "reason": skip_reason,
                                      "side": side, "steer_cmd": signed,
                                      "space": space, "analyse": None})
                         continue

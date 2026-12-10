@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import enum
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 
@@ -93,6 +95,20 @@ class CheckResult:
     #
     # 语义：verified 只代表「航向已验证」，不代表「静态指标无告警」。
     pending_from: Optional["Status"] = None
+    # -- 清理后复检（2026-11-19 审查 P1-11）---------------------------------
+    #
+    # 手工清理使用痕迹之后的复检**不覆盖**初测结果：初测是现场事实，
+    # AGENTS.md 要求保留原始自动判定、人工复核单独记录。复检作为一条
+    # 独立记录追加进 `Report.rechecks`，用下面三个字段把两边的指向写明，
+    # 读者能看出「这条是复检」「它复检的是第几项」「原来的项被谁看过」。
+    #
+    # 这三个字段都只是**标注**，不改变任何 status 字段的取值。
+    #
+    #   复检记录上：recheck_of = 11，recheck_at = "2026-11-19 15:04:05"
+    #   初测项上：  superseded_by = "2026-11-19 15:04:05 清理后复检：PASS（…）"
+    recheck_of: Optional[int] = None
+    recheck_at: str = ""
+    superseded_by: str = ""
 
     def add(self, name: str, value: Any, unit: str = "",
             expected: Optional[str] = None, note: str = "") -> None:
@@ -120,6 +136,11 @@ PHASE_LABELS = {
 def phase_label(phase: str) -> str:
     """phase 枚举 → 报告里显示的环节名。未知值原样返回，不吞。"""
     return PHASE_LABELS.get(phase, phase or "未标注阶段")
+
+
+def _now_stamp() -> str:
+    """时间戳格式与 Report.started_at 保持一致（人读 + 可排序）。"""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 @dataclass
@@ -151,24 +172,170 @@ class Report:
     # 报告开头要醒目展示 —— 读者必须知道拿到的是「被清过的车」。
     cleanup_declaration: str = ""
 
+    # -- 初测快照与清理后复检（2026-11-19 审查 P1-11）----------------------
+    #
+    # 初测是现场事实。AGENTS.md：「报告应保留原始自动判定，人工复核结果
+    # 单独记录，不能覆盖原始事实」。手工清理使用痕迹之后的复检曾直接
+    # 覆写 `results` 里的第 11 项 —— 原始 WARN 消失，复检 PASS 冒充自动判定。
+    #
+    # 现在的分工：
+    #   results           初测自动判定（事实来源；复检永远不改它）
+    #   initial_results   复检前对 results 的**深拷贝**快照（不是同一个对象）
+    #   rechecks          清理后复检记录，逐条追加，带 recheck_of / recheck_at
+    #   verdict_evidence  判定用哪一集证据："initial"（默认）或 "recheck"
+    #
+    # `verdict_basis` 会把选中的证据集写成一句人话，报告与界面都要显示它，
+    # 避免「初测和复检混着用却不说」。
+    initial_results: List[CheckResult] = field(default_factory=list)
+    initial_snapshot_at: str = ""
+    rechecks: List[CheckResult] = field(default_factory=list)
+    verdict_evidence: str = "initial"
+
     def add(self, result: CheckResult) -> None:
         self.results.append(result)
 
+    # -- 初测快照 / 清理后复检 -------------------------------------------
+
+    def snapshot_initial(self, at: str = "") -> None:
+        """冻结初测结果（深拷贝）。
+
+        只在第一次真正拷贝；重复调用不会用后来的状态覆盖快照 ——
+        否则复检结果又会漫回「初测」。快照与 `results` 不共享任何
+        CheckResult / Measurement 对象。
+        """
+        if self.initial_results:
+            return
+        self.initial_results = deepcopy(self.results)
+        self.initial_snapshot_at = at or _now_stamp()
+
+    def note_cleanup(self, text: str, at: str = "") -> str:
+        """把一次手工清理写进报告开头的声明，返回带时间的整句。
+
+        这个入口是给「点『清理使用记录』」那条路径用的：原来只有
+        runner 的自动清理会写 `cleanup_declaration`，手工清理不写，
+        报告开头的「车辆状态提示」于是一直是空的（审查 P1-11）。
+        """
+        stamp = at or _now_stamp()
+        detail = (text or "").strip().rstrip("。；")
+        line = f"{stamp} 手工清理车辆使用痕迹"
+        if detail:
+            line += f"：{detail}"
+        if self.cleanup_declaration:
+            self.cleanup_declaration = f"{self.cleanup_declaration}；{line}"
+        else:
+            self.cleanup_declaration = line
+        return stamp
+
+    def record_recheck(self, check: CheckResult, cleanup: str = "",
+                       at: str = "",
+                       use_as_evidence: bool = True) -> CheckResult:
+        """追加一条清理后复检记录，**不替换**初测项。
+
+        做四件事：
+          1. 记录清理动作到 `cleanup_declaration`（带时间）
+          2. 冻结初测快照（若还没有）
+          3. 在复检记录上标注 `recheck_of` / `recheck_at`，
+             在初测项上标注 `superseded_by`（只标注，不改 status）
+          4. 按 `use_as_evidence` 决定判定是否改用复检结果 ——
+             用与不用都会由 `verdict_basis` 写明。
+        """
+        stamp = at or _now_stamp()
+        if cleanup:
+            self.note_cleanup(cleanup, at=stamp)
+
+        check.recheck_of = check.number
+        check.recheck_at = stamp
+
+        label = (f"{stamp} 清理后复检：{check.status.value.upper()}"
+                 + (f"（{check.summary}）" if check.summary else ""))
+        original = None
+        for item in self.results:
+            if item.number == check.number:
+                original = item
+                break
+        if original is not None:
+            original.superseded_by = label
+
+        # 快照在标注之后取：模板要能同时看到「初测 WARN」和「已清理」标注。
+        self.snapshot_initial(at=stamp)
+        for item in self.initial_results:
+            if item.number == check.number:
+                item.superseded_by = label
+
+        self.rechecks.append(check)
+        if use_as_evidence:
+            self.verdict_evidence = "recheck"
+        return check
+
+    @property
+    def evidence_results(self) -> List[CheckResult]:
+        """判定实际使用的证据集。
+
+        没有复检时就是 `results`（与改造前完全一致）。
+        有复检时按 `verdict_evidence` 选：
+          - "initial"：初测快照，复检只作附列
+          - "recheck"：初测快照 + 被复检项替换为复检结果（其余项仍用初测）
+        """
+        if not self.rechecks:
+            return self.results
+        base = self.initial_results or self.results
+        if self.verdict_evidence != "recheck":
+            return base
+        latest: Dict[int, CheckResult] = {}
+        for item in self.rechecks:
+            if item.recheck_of is not None:
+                latest[item.recheck_of] = item
+        return [latest.get(item.number, item) for item in base]
+
+    @property
+    def verdict_basis(self) -> str:
+        """判定依据的一句话说明（报告与界面都必须显示）。"""
+        if not self.rechecks:
+            return "初测自动判定"
+        numbers = sorted({r.recheck_of for r in self.rechecks
+                          if r.recheck_of is not None})
+        which = "、".join(f"第 {n} 项" for n in numbers)
+        if self.verdict_evidence == "recheck":
+            return f"清理后复检（{which}用复检结果，其余用初测）"
+        return f"初测自动判定（{which}的清理后复检未参与判定）"
+
+    @property
+    def recheck_summary(self) -> List[Dict[str, Any]]:
+        """模板用的复检对照：初测什么状态 → 复检什么状态。"""
+        items: List[Dict[str, Any]] = []
+        for item in self.rechecks:
+            original = next(
+                (r for r in self.results if r.number == item.recheck_of), None)
+            items.append({
+                "number": item.number,
+                "title": item.title,
+                "recheck_of": item.recheck_of,
+                "recheck_at": item.recheck_at,
+                "initial_status": (original.status.value if original else ""),
+                "initial_disposition": (
+                    "已清理" if original is not None and original.status is Status.WARN
+                    else ""),
+                "recheck_status": item.status.value,
+                "summary": item.summary,
+                "is_evidence": self.verdict_evidence == "recheck",
+            })
+        return items
+
     @property
     def failed(self) -> List[CheckResult]:
-        return [r for r in self.results if r.status is Status.FAIL]
+        return [r for r in self.evidence_results if r.status is Status.FAIL]
 
     @property
     def warned(self) -> List[CheckResult]:
-        return [r for r in self.results if r.status is Status.WARN]
+        return [r for r in self.evidence_results if r.status is Status.WARN]
 
     @property
     def passed(self) -> List[CheckResult]:
-        return [r for r in self.results if r.status is Status.PASS]
+        return [r for r in self.evidence_results if r.status is Status.PASS]
 
     @property
     def skipped(self) -> List[CheckResult]:
-        return [r for r in self.results if r.status is Status.SKIP]
+        return [r for r in self.evidence_results if r.status is Status.SKIP]
 
     @property
     def blocking_items(self) -> List[Dict[str, Any]]:
@@ -278,13 +445,14 @@ class Report:
     @property
     def executed(self) -> List[CheckResult]:
         """真正跑了的项（不含 SKIP 和 MANUAL）。"""
-        return [r for r in self.results
+        return [r for r in self.evidence_results
                 if r.status in (Status.PASS, Status.WARN, Status.FAIL)]
 
     @property
     def pending(self) -> List[CheckResult]:
         """中间态：本阶段测过，但要等后续阶段才能下结论。"""
-        return [r for r in self.results if r.status is Status.PENDING]
+        return [r for r in self.evidence_results
+                if r.status is Status.PENDING]
 
     @property
     def unverified(self) -> List[CheckResult]:
@@ -293,13 +461,13 @@ class Report:
         两者对「能不能交付」是同一件事：都还没验证完。
         报告里分开列，是为了让读者知道是「没做」还是「做了一半」。
         """
-        return [r for r in self.results
+        return [r for r in self.evidence_results
                 if r.status in (Status.SKIP, Status.PENDING)]
 
     @property
     def judged(self) -> List[CheckResult]:
         """可参与判定的项：排除人工项，但 SKIP 计入。"""
-        return [r for r in self.results if r.status is not Status.MANUAL]
+        return [r for r in self.evidence_results if r.status is not Status.MANUAL]
 
     @property
     def pass_ratio(self) -> float:
@@ -340,7 +508,11 @@ class Report:
         if self.aborted_reason:
             return f"测试中途终止：{self.aborted_reason}"
 
-        if any(r.status is Status.FAIL and r.fatal for r in self.results):
+        # 以下都基于**选定的证据集**（evidence_results），不是裸 results。
+        # 没复检时两者是同一个列表；有复检时由 verdict_basis 说明用了哪集。
+        evidence = self.evidence_results
+
+        if any(r.status is Status.FAIL and r.fatal for r in evidence):
             return "不具备交付条件（存在致命项失败）"
 
         if self.failed:
@@ -353,7 +525,7 @@ class Report:
         # 既不是 PASS 也不是 FAIL —— 若照常放行，「致命项没验证完」就会
         # 被 skip_ratio 这条宽松阈值（20%）掩盖掉。
         # 报告里仍可人工勾选「确认接受」，那是显式的责任承担。
-        fatal_pending = [r for r in self.results
+        fatal_pending = [r for r in evidence
                          if r.fatal and r.status is Status.PENDING]
         if fatal_pending:
             titles = "、".join(r.title for r in fatal_pending[:3])
@@ -406,7 +578,8 @@ class Report:
             return "bad"
         # 与 verdict 保持一致：致命项停在 PENDING 也是「不具备交付条件」，
         # 颜色必须是红的。两处分开实现很容易漂移，所以条件写全。
-        if any(r.fatal and r.status is Status.PENDING for r in self.results):
+        if any(r.fatal and r.status is Status.PENDING
+               for r in self.evidence_results):
             return "bad"
         if self.warned or self.unverified:
             return "warn"

@@ -256,15 +256,24 @@ class TestCleanupUpdatesCheck11:
         assert "清理与复检" in done, "没往 raw.log 追加清理记录"
 
     def test_cleanup_done_refreshes_card_and_report(self):
+        """清理后要刷新卡片并重渲染，但**不能覆盖**初测结果。
+
+        2026-11-19 审查 P1-11：原断言要求 `self.report.results[i] = check`
+        （直接替换），正是被否决的做法 —— 初测 WARN 会消失。
+        现在要求走 record_recheck：初测保留、复检追加。
+        """
         src = self._src()
-        block = src[src.index("def _on_cleanup_done"):]
+        block = src[src.index("def _apply_cleanup_recheck"):]
         # 到下一个方法定义为止
         rest = block[10:]
         nxt = rest.find("\n    def ")
         if nxt > 0:
             block = block[:nxt + 10]
         assert "card.set_result" in block, "没更新卡片"
-        assert "self.report.results[i] = check" in block, "没更新报告对象"
+        assert "record_recheck" in block, "没把复检追加进报告"
+        assert "self.report.results[i] = check" not in block, (
+            "又直接替换了初测结果（P1-11）"
+        )
         assert "render(self.report" in block, "没重渲染磁盘报告"
 
     def test_keep_history_comes_from_baseline(self):

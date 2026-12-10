@@ -19,10 +19,11 @@ import json
 import os
 import time
 import traceback
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__ as _pkg_version
 from . import profile as product_profile
@@ -136,6 +137,10 @@ class Context:
     answers: Dict[str, str] = field(default_factory=dict)
     # bringup 是否由本程序启动；False 表示用户已经自己起好了
     owns_bringup: bool = True
+    # 本轮会话 token（auto 模式专用，由 runner 每轮生成）。
+    # 串口采集目录靠它区分「本轮」与「别人的/上一轮的」：
+    # 只允许清 <log_dir>/session-<本 token>，父目录与 attach 模式一律不碰。
+    session_token: str = ""
     # 电压实测值。仅供报告展示与运动项注明背景（"本次电压 X V"），
     # **不再作为运动测试的开关**（2026-11-26 用户决定：电压是独立检测项）。
     voltage_v: Optional[float] = None
@@ -245,6 +250,9 @@ class Runner:
         self._remote: Optional[Remote] = None
         self._ctx: Optional[Context] = None
         self._lock: Optional[InstanceLock] = None
+        # 取消链三态（cancel_requested / stop_sent / stop_confirmed）。
+        # 由 request_cancel() 写入，供界面与报告如实展示「停车到哪一步了」。
+        self.cancel_state: Dict[str, Any] = {}
 
     # -- 主流程 -----------------------------------------------------------
 
@@ -342,6 +350,11 @@ class Runner:
         ctx = Context(remote=self._remote, baseline=baseline, profile=profile,
                       host=self.host,
                       answers=self.answers, owns_bringup=(self.mode == "auto"),
+                      # 每轮一个独占 token：串口采集目录是 <log_dir>/session-<token>，
+                      # 只清理这个目录，父目录永远不删（PR5 审查 P0-1）。
+                      # attach 模式不给 token —— 目录归用户，本轮只读。
+                      session_token=(uuid.uuid4().hex[:12]
+                                     if self.mode == "auto" else ""),
                       motion_level=self.motion,
                       motion_armed=bool(self.answers.get("motion_armed")),
                       sudo_password=self.sudo_password,
@@ -362,17 +375,36 @@ class Runner:
             ctx.remote.run(f"rm -f {shquote(ros_remote.VOLTAGE_TAP_PATH)}",
                            record=False)
 
-            # 同理清掉串口桥接的日志目录（第 12 项）。
+            # 同理处理串口桥接的日志（第 12 项）。
             # 不清的话，只要现场手工跑过一次 tap_probe，之后每次检测
             # 第 12 项都会把那份旧数据当成本次结果判 PASS
             # —— 报告会写「链路正常」并附上一排陈旧电压值。
             # 这是 Round 10 审查发现的伪验证，比单纯 SKIP 更危险。
-            # 无条件清（不看开关）：残留本身就是垃圾，清掉最安全。
+            #
+            # 但不能像以前那样 `rm -rf <log_dir>`（PR5 审查 P0-1）：
+            #   · log_dir 来自 profile，写错一个字就能删掉别的东西；
+            #   · attach 模式下那目录属于**用户自己起的进程**，删掉后
+            #     运行中的录音进程会继续往已解除链接的 fd 写，本轮证据读不出来。
+            # 所以改成本轮独占子目录 <log_dir>/session-<token>，只清这一份。
             tap_cfg = getattr(getattr(profile, "ros", None), "tap", None)
             if tap_cfg is not None:
-                # log_dir 来自 profile，只校验了「绝对路径」，没禁空格。
-                # 这是 rm -rf，必须加引号 —— 否则 /tmp/my tap 会变成删两个路径。
-                ctx.remote.run(f"rm -rf {shquote(tap_cfg.log_dir)}", record=False)
+                if ctx.owns_bringup:
+                    # 先绑定 token：车端补丁按它写，第 12 项按同一个值读。
+                    tap_cfg.session_token = ctx.session_token
+                    # 归属校验：拿不到路径就**不删**（宁可留垃圾，不可误删）。
+                    session_dir = tap_cfg.verified_session_dir(ctx.session_token)
+                    if session_dir:
+                        # 路径来自 profile，未禁空格，所以照样要引号。
+                        ctx.remote.run(
+                            f"rm -rf {shquote(session_dir)}", record=False)
+                    else:
+                        ctx.say(
+                            "   ⚠ 串口采集目录的会话归属校验未通过，"
+                            "本轮不清旧数据（宁可留垃圾，不可误删）")
+                else:
+                    # attach 模式：目录归用户，一行 rm 都不能发。
+                    # 不设 token，第 12 项退回读 log_dir；读不到就明确报证据不可用。
+                    ctx.say("   attach 模式：不清串口采集目录（目录属于用户自己的进程）")
 
             self._run_static_phase(ctx)
             if self._should_abort():
@@ -562,7 +594,10 @@ class Runner:
     def _should_abort(self) -> bool:
         """致命项失败或用户请求停止时，不再继续。"""
         if self._ctx is not None and getattr(self._ctx, "cancel_requested", False):
-            self.report.aborted_reason = "用户手动停止"
+            # 不要覆盖取消链已经写进去的停车结论（如「零速命令失败」）。
+            # 这里无脑赋值会把「停车未确认」抹成一句「用户手动停止」。
+            if not self.report.aborted_reason:
+                self.report.aborted_reason = "用户手动停止"
             return True
         for result in self.report.results:
             if result.status is Status.FAIL and result.fatal:
@@ -577,7 +612,15 @@ class Runner:
         1. 置取消标志 → 检测项之间、运动段之间不再继续
         2. **立即发零速** → 车马上停，不用等当前段跑完
 
-        返回 (cancel_requested, stop_ok) 供界面展示。
+        返回 (cancel_requested, stop_ok) 供界面展示（两元素元组，界面按此解包）。
+
+        三态区分（PR5 审查 P1-7），逐项如实写入 `self.cancel_state` 与报告：
+          cancel_requested  用户点了停止
+          stop_sent         中止文件已发出 + 零速命令退出码为 0
+          stop_confirmed    stop_sent 且底盘确有反馈（odom 仍在发）
+
+        `stop_ok` 就是 `stop_confirmed`。旧版只要 SSH **连上**就写 True：
+        abort 文件与零速命令双双失败时仍报「零速已发送」，界面因此不提示接管。
         """
         if self._ctx is None:
             return (False, False)
@@ -585,33 +628,122 @@ class Runner:
 
         # 只有在自动模式下（ROS 由本程序管理）才由这里发停车；
         # 否则用户自己管车，不该被我们插入一条指令。
-        stop_ok = False
+        state = self._send_stop()
+        state["cancel_requested"] = True
+        self.cancel_state = state
         try:
-            from .ssh import Remote
+            self._ctx.cancel_stop_state = state
+        except Exception:
+            pass
+
+        if not state["stop_confirmed"]:
+            note = f"停车未确认：{state['detail']}"
+            existing = self.report.aborted_reason
+            if not existing:
+                self.report.aborted_reason = "用户手动停止；" + note
+            elif note not in existing:
+                self.report.aborted_reason = existing + "；" + note
+        return (True, bool(state["stop_confirmed"]))
+
+    def _send_stop(self) -> dict:
+        """发停车并把三步结果如实记账（不猜、不默认 True）。
+
+        abort_file_ok / pub_ok / feedback_ok 各看**实际退出码**：
+        `Remote.run()` 超时或断线返回 exit_code=-1，不抛异常，
+        旧代码不看 exit_code 就写 stop_ok=True，正是「取消链骗人」的根源。
+        """
+        from .ssh import Remote
+
+        cmd_topic = (self.profile.ros.topic("cmd")
+                     if self.profile else "/tianracer/ackermann_cmd")
+        odom_topic = (self.profile.ros.topic("odom")
+                      if self.profile else "/tianracer/odom")
+        # 本轮独有的中止文件；没有 token 就不发 —— 宁可只发零速，
+        # 也不用会误伤下一轮的固定路径 /tmp/tt_spin_abort。
+        token = str(getattr(self._ctx, "spin_abort_token", "") or "").strip()
+        abort_file = f"/tmp/tt_spin_abort_{token}" if token else ""
+
+        state = {
+            "cancel_requested": False,
+            "stop_sent": False,
+            "stop_confirmed": False,
+            "abort_file": abort_file,
+            "abort_file_ok": False,
+            "zero_speed_attempts": 0,
+            "zero_speed_ok": 0,
+            "feedback_ok": False,
+            "failed_at": "",
+            "detail": "",
+        }
+
+        try:
             quick = Remote(self.host, self.user, self._password, timeout=6)
             quick.connect()
+        except Exception as exc:
+            state["failed_at"] = "connect"
+            state["detail"] = f"SSH 连接失败（{type(exc).__name__}），零速未发出"
+            return state
+
+        try:
+            # 先通知探针自己停：转圈探针 20 Hz 发指令，
+            # 直接发零速会被它覆盖，车停不下来。
+            if abort_file:
+                res = quick.run(f"touch {abort_file}", timeout=8, record=False)
+                state["abort_file_ok"] = getattr(res, "exit_code", -1) == 0
+            else:
+                state["detail"] = "本轮无转圈取消令牌，未发中止文件（仅发零速）"
+
+            for _ in range(2):
+                state["zero_speed_attempts"] += 1
+                res = quick.run(
+                    ros_remote.ros(
+                        f"timeout 3 rostopic pub -1 {cmd_topic} "
+                        "ackermann_msgs/AckermannDrive "
+                        "'{speed: 0.0, steering_angle: 0.0}'",
+                        self.profile,
+                    ),
+                    timeout=12, record=False,
+                )
+                if getattr(res, "exit_code", -1) == 0:
+                    state["zero_speed_ok"] += 1
+
+            # 底盘反馈：odom 还在发说明底盘节点活着、刚收到的零速有人收。
+            # 连不上/没消息时 exit_code 非 0，这里不会假装确认。
+            res = quick.run(
+                ros_remote.ros(f"timeout 3 rostopic echo -n 1 {odom_topic}",
+                               self.profile),
+                timeout=12, record=False,
+            )
+            out = (getattr(res, "stdout", "") or "").strip()
+            state["feedback_ok"] = (getattr(res, "exit_code", -1) == 0
+                                    and bool(out))
+        except Exception as exc:
+            state["failed_at"] = state["failed_at"] or "exception"
+            state["detail"] = state["detail"] or (
+                f"发送停车命令出错：{type(exc).__name__}: {exc}")
+        finally:
             try:
-                # 先通知探针自己停：转圈探针 20 Hz 发指令，
-                # 直接发零速会被它覆盖，车停不下来。
-                quick.run("touch /tmp/tt_spin_abort", timeout=8, record=False)
-                cmd_topic = (self.profile.ros.topic("cmd")
-                             if self.profile else "/tianracer/ackermann_cmd")
-                for _ in range(2):
-                    quick.run(
-                        ros_remote.ros(
-                            f"timeout 3 rostopic pub -1 {cmd_topic} "
-                            "ackermann_msgs/AckermannDrive "
-                            "'{speed: 0.0, steering_angle: 0.0}'",
-                            self.profile,
-                        ),
-                        timeout=12, record=False,
-                    )
-                stop_ok = True
-            finally:
                 quick.close()
-        except Exception:
-            stop_ok = False
-        return (True, stop_ok)
+            except Exception:
+                pass
+
+        # 三态定调：每一步都看实际结果，任何一步失败都点名。
+        state["stop_sent"] = (state["zero_speed_ok"] > 0
+                              and (state["abort_file_ok"] or not abort_file))
+        state["stop_confirmed"] = state["stop_sent"] and state["feedback_ok"]
+        if not state["stop_confirmed"]:
+            reasons = []
+            if abort_file and not state["abort_file_ok"]:
+                reasons.append("中止文件发送失败")
+            if state["zero_speed_ok"] == 0:
+                reasons.append("零速命令全部失败")
+            if state["stop_sent"] and not state["feedback_ok"]:
+                reasons.append("底盘无反馈，无法确认已停")
+            state["failed_at"] = state["failed_at"] or "verify"
+            extra = "、".join(reasons) or state["detail"]
+            state["detail"] = (state["detail"] + "；" + extra).strip("；") \
+                if state["detail"] else extra
+        return state
 
     # -- 三个阶段 ---------------------------------------------------------
 

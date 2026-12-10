@@ -26,19 +26,26 @@
 - 只读不写：本工具不发送任何运动指令
 - 电压帧上报极稀疏（实车 20 秒仅 3 帧），要稳定观测请用 ≥120 秒
 
-退出码：0 正常，1 参数/连接错误，2 车辆侧失败，3 解析失败
+退出码：0 正常，1 参数/连接错误，2 车辆侧失败（含**取回失败**），3 解析失败
+
+取回失败必须走到退出码 2，不能静默成「解析失败（3）」：
+两者排查方向相反 —— 前者查 SSH / 权限 / base64，后者查波特率与帧格式。
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
+import posixpath
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# 取回与解码**复用第 12 项的实现**，不在这里另写一份。
+# 这个工具的价值就是「先用它确认，再把结论搬到 GUI」，两边的四态语义、
+# 严格解码与退出码口径必须完全一致；各写一份的结果就是一边修了另一边没修。
+from checks.protocol import fetch_raw                      # noqa: E402
 from core.protocol import FrameParser, ParseStats          # noqa: E402
 from core.profile import load as load_profile              # noqa: E402
 from core.remote import source_only                        # noqa: E402
@@ -81,11 +88,33 @@ def env_exports(profile, overrides: dict) -> str:
 
     工作空间、启动包、环境变量全部从 profile 取 —— 这个工具没有任何
     产品专属字符串，换产品只改 profile。
+
+    值一律 `shquote`：这里面有串口路径、pty 路径与录音目录，都可能
+    带空格。`export KEY=/tmp/my tap` 会被 shell 拆成两个赋值 ——
+    变量只拿到 `/tmp/my`，后一个词当成命令执行。（`core/profile.py`
+    的 `ros_env_prefix` 也是同一类拼法，那里不在本文件范围内。）
     """
     merged = dict(getattr(profile.ros, "env_overrides", {}) or {})
     merged.update(overrides)
-    parts = [f"export {key}={value}" for key, value in merged.items()]
+    parts = [f"export {key}={shquote(str(value))}" for key, value in merged.items()]
     return "; ".join(parts) + "; " if parts else ""
+
+
+def removable_capture_dir(path: str) -> bool:
+    """这个目录能不能在取回后 `rm -rf`。
+
+    `--dir` 是手动给的。不设闸的话 `--dir /home/sunrise` 会在取回后
+    把家目录删掉 —— 本仓库的 `log_dir` 校验（`core/profile.py`）
+    只管 profile，管不到命令行参数。
+
+    只放行采集目录自己：目录名是 `tap` / `tap_*` / `session-*`，
+    且不是根目录。不清子目录里的东西本来也不归本工具管。
+    """
+    normalized = posixpath.normpath(path or "/")
+    if normalized in ("", "/"):
+        return False
+    name = posixpath.basename(normalized)
+    return name == "tap" or name.startswith("tap_") or name.startswith("session-")
 
 
 def log(msg: str) -> None:
@@ -132,12 +161,18 @@ def main() -> int:
                     help="波特率，缺省从 profile 的 *_BASE_BAUDRATE 取")
     ap.add_argument("--keep-raw", action="store_true",
                     help="把原始日志存到本地，便于事后复查")
+    ap.add_argument("--dir", default=None,
+                    help="采集目录（缺省用 profile 的 ros.tap.log_dir）。"
+                         "读取与删除都只用这一个目录，输出里会打印它")
     args = ap.parse_args()
 
     profile = load_profile(args.profile)
     # 日志目录从 profile 取，与 checks/protocol.py 用同一个来源。
     # 两边各写一份硬编码迟早会分叉。
-    tap_dir = profile.ros.tap.log_dir
+    tap_dir = args.dir or profile.ros.tap.log_dir
+    if not tap_dir.startswith("/"):
+        log(f"[!] --dir 必须是绝对路径：{tap_dir}")
+        return 1
     overrides = getattr(profile.ros, "env_overrides", {}) or {}
 
     # 串口与波特率未显式指定时，从同一个 env_overrides 取，
@@ -170,12 +205,15 @@ def main() -> int:
                    f"mkdir -p {shquote(tap_dir)}", record=False)
 
         # --- 上传并启动 tap ---
+        # 串口、目录全部引号包裹：`--out /tmp/my tap` 会变成两个参数，
+        # 录音器会把 "tap" 当成多余参数报错退出，而采集只是个空结果。
         remote.put_script(tap_source, REMOTE_TAP)
         remote.run(
-            f"chmod +x {REMOTE_TAP}; "
-            f"setsid nohup python3 {REMOTE_TAP} --port {args.port} "
-            f"--baud {args.baud} --out {tap_dir} "
-            f"> {TAP_OUT} 2>&1 < /dev/null & echo started",
+            f"chmod +x {shquote(REMOTE_TAP)}; "
+            f"setsid nohup python3 {shquote(REMOTE_TAP)} "
+            f"--port {shquote(str(args.port))} "
+            f"--baud {int(args.baud)} --out {shquote(tap_dir)} "
+            f"> {shquote(TAP_OUT)} 2>&1 < /dev/null & echo started",
             record=False,
         )
         log("[2/6] 桥接已启动，等待 pty 就绪…")
@@ -261,28 +299,51 @@ def main() -> int:
             pass
 
     # --- 取回并解析 ---
+    log(f"[6/6] 从 {tap_dir} 取回（这就是本次读完即删的目录）")
+    fetched = {}
     try:
-        def fetch(name: str) -> bytes:
-            raw = remote.run(
-                f"head -c 8000000 {shquote(tap_dir + '/' + name)} "
-                f"2>/dev/null | base64 -w0",
-                timeout=120, record=False).stdout
-            text = "".join((raw or "").split())
-            return base64.b64decode(text) if text else b""
-
-        down = fetch("from_mcu.raw")
-        up = fetch("to_mcu.raw")
+        for name in ("from_mcu.raw", "to_mcu.raw"):
+            got = fetch_raw(remote, posixpath.join(tap_dir, name),
+                            limit=8_000_000, timeout=120)
+            fetched[name] = got
+            # 状态与原因逐条打出来：`ok` / `empty` / `missing` / `error`
+            # 是四个不同的排查方向，不能缩成一句「取回 N 字节」。
+            log(f"  {name}: {got.state}（{got.reason}）")
     finally:
         # 取回后清掉车上的日志目录。
         # 不留给下一次：第 12 项读的就是这个目录，残留数据会被当成
         # 下一次检测的结果（Round 10 审查）。必须放在 close() 之前。
-        try:
-            remote.run(f"rm -rf {shquote(tap_dir)}", record=False)
-        except Exception:
-            pass
+        if removable_capture_dir(tap_dir):
+            try:
+                remote.run(f"rm -rf {shquote(tap_dir)}", record=False)
+            except Exception:
+                pass
+        else:
+            # --dir 指到的不是采集目录（例如家目录）：不能删。
+            log(f"  目录名不像采集目录，未删除：{tap_dir}")
         remote.close()
 
-    log("[6/6] 解析")
+    # 取回失败必须**传播成退出码**，不能当成「没有数据」然后去解析空串：
+    # 那会把一次传输故障报成「链路没有任何可解析帧」。
+    broken = {name: got for name, got in fetched.items()
+              if got.state == "error"}
+    if broken:
+        log("\n取回失败：" + "；".join(
+            f"{name}：{got.reason}" for name, got in broken.items()))
+        log("  这是读取路径的问题（SSH / 权限 / base64 损坏），"
+            "不是协议链路异常，先修采集再重跑。")
+        return 2
+
+    if all(got.state in ("missing", "empty") for got in fetched.values()):
+        log("\n两个方向都没有数据，不能判定链路。")
+        log("  missing = 采集没产出（查补丁/启动）；"
+            "empty = 产出了空文件（查串口是否真的打开）。")
+        return 2
+
+    down = fetched["from_mcu.raw"].data
+    up = fetched["to_mcu.raw"].data
+
+    log("解析")
     log(f"  下行（下位机→上位机）{len(down)} 字节")
     log(f"  上行（上位机→下位机）{len(up)} 字节")
 

@@ -1,11 +1,35 @@
+# -*- coding: utf-8 -*-
+# 上一行不是装饰：requirements.txt 里有中文注释，而 pip 在 Windows 中文
+# 系统（cp936/GBK 默认编码）上会先按 GBK 解码整个文件，解不开就直接报
+# UnicodeDecodeError，`pip install -r requirements.txt` 一条都装不上。
+# PEP 263 的编码声明能让 pip 按 UTF-8 读。已在本机（Python 3.12 + Windows
+# 中文 locale）实测：无声明 exit=2，有声明 exit=0。别删这一行。
+#
+# 上位机（运行检测软件的那台电脑）的依赖。分两段，别混在一起：
+#   核心依赖     —— 跑图形界面与检测必需
+#   可选工具依赖 —— 只在用对应工具时才需要；`pip install -r requirements.txt`
+#                   会把两段一起装上，装了也不会改变核心行为。
+#
+# 车端（车辆上的 RDK）不需要装核心依赖：probes/ 下的脚本只用 Python 标准库
+# + rospy。rospy 在 source /opt/ros/noetic/setup.bash 之后才可见，程序会自动处理。
+# 唯一例外是下面「可选工具依赖」里的 pyserial —— 只有走 PTY 桥接时才要装到车端。
+
+# ---- 核心依赖 ----
 paramiko>=2.8
 Jinja2>=3.0
 PyYAML>=5.4
 psutil>=5.9
 PyQt5>=5.15
 
-# 说明：车辆端不需要安装任何依赖，probes/ 下的脚本只用 Python 标准库 + rospy。
-# rospy 在 source /opt/ros/noetic/setup.bash 之后才可见，程序会自动处理。
+# ---- 可选工具依赖 ----
+# pyserial：仅 probes/serial_tap.py 的 PTY 桥接方式需要，且装在**车端**（Linux）。
+#   T110 默认走车端内嵌录音（见 docs/patches/，不引入任何新依赖），那条路不需要它。
+#   缺件时 serial_tap.py 输出 `TAP_ERROR pyserial_missing` 并以 2 退出。
+#   ⚠ 它目前**不打印安装命令**，见 docs/development.md 的待改清单。
+pyserial>=3.5
+# Pillow：仅 tools/capture_window.py、tools/screenshot_window.py 两个
+#   Windows 截图工具需要，与检测功能无关。
+Pillow>=9.0
 
 # psutil 用于有线模式检测本机 USB 网段。缺失时会退化为纯 ping 判断，
 # 功能仍可用，只是有线连接检测稍不精确。

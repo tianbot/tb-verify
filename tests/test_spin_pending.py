@@ -105,7 +105,7 @@ class _FakeCtx:
         self.spin_verified = False
 
 
-# 真实打滑：四驱同速的阿克曼车转弯时 odom 一定大于 IMU（转 360° 时约 29%）。
+# 真实打滑：带差速器的四驱阿克曼车转弯时 odom 仍会大于 IMU（转 360° 时约 29%）。
 # 夹具用这个比例，否则「打滑率判据」测不出真实行为。
 SPIN_OK = {
     "ok": True, "aborted": False, "reached": True, "anomaly": "",
@@ -118,7 +118,7 @@ SPIN_OK = {
 def _spin(imu, odom=None, reached=True, aborted=False, slip_pct=29.0):
     """构造一帧 spin_probe 结果。
 
-    不传 `odom` 时按**理论打滑率**反算 —— 四驱同速的阿克曼车转弯必然
+    不传 `odom` 时按**理论打滑率**反算 —— 带差速器的四驱阿克曼车转弯仍有
     打滑（δ=0.35 时约 29%），odom 一定大于 IMU。
     以前夹具里 odom≈imu 是物理上不可能的值，会让打滑判据测不到真实行为。
 
@@ -196,7 +196,7 @@ class TestSpinJudgement:
         assert verified is False
 
     def test_expected_slip_passes(self, monkeypatch):
-        """29% 打滑是四驱同速的必然结果，不能因此判失败。
+        """29% 打滑是带差速器的四驱的正常表现，不能因此判失败。
 
         2026-11-10 实测：IMU 360.68°、odom 463.28°，打滑 28.4%。
         旧判据拿 102.6° 的差值判 FAIL，等于用物理上达不到的标准判它。
@@ -989,3 +989,862 @@ class TestPendingSurvivesWarn:
         result = odom_mod.run(ctx)
         assert result.status is Status.PENDING, result.status
         assert result.needs_ground is True
+
+
+# ---------------------------------------------------------------------------
+# PR5 审查 P1-6：左右方向完全相反仍判 PASS
+# ---------------------------------------------------------------------------
+
+class TestSpinDirectionGuard:
+    """方向必须按**带符号**的目标与误差判断，反向要 FAIL 并停止后续运动段。
+
+    旧判据 `abs(abs(imu) - abs(target))` 让「左转指令 +360°、实测 −360°」
+    的误差也等于 0：左右两圈方向全反，报告仍是四个 PASS + verified=True，
+    进而把 IMU / 里程计的「待落地验证」释放成 PASS（PR5 审查 P1-6）。
+
+    本组用**生产值**（容差 3°、告警 8°，ADR-0008），不是放大的测试专用值。
+    """
+
+    BASELINE = {
+        "motion": {
+            "micro_pulse": {"speed": 0.05, "duration": 0.1,
+                            "min_displacement_m": 0.0005},
+            "bench": {
+                "forward_speed": 0.1, "forward_duration": 0.1,
+                "min_displacement_m": 0.005,
+                "reverse_speed": -0.1, "reverse_duration": 0.1,
+                "steer_angle": 0.3, "steer_duration": 0.1,
+                "steer_speed": 0.05,
+            },
+            "ground": {
+                "forward_speed": 0.1, "forward_duration": 0.1,
+                "forward_expected_m": 0.3, "forward_tolerance": 0.2,
+                "reverse_speed": -0.1, "reverse_duration": 0.1,
+                "reverse_expected_m": 0.3, "reverse_tolerance": 0.2,
+                "steer_angle": 0.3, "steer_duration": 0.1,
+                "steer_expected_yaw_deg": 11, "steer_tolerance_deg": 6,
+            },
+            "spin": {
+                "speed": 0.12, "steer_angle": 0.35, "target_yaw_deg": 360,
+                "max_seconds": 90,
+                "yaw_tolerance_deg": 3, "yaw_warn_deg": 8,
+                "closure_warn_m": 0.3, "slip_tolerance_pct": 15,
+            },
+            "safety": {"spin_max_speed_mps": 0.25, "spin_max_seconds": 120},
+        }
+    }
+
+    def _run_spin(self, monkeypatch, responses):
+        from checks import motion
+
+        rec = _ProbeRecorder(responses)
+        monkeypatch.setattr(motion, "run_probe", rec)
+        ctx = _FakeCtx(self.BASELINE, "full")
+        result = CheckResult(number=20, title="运动控制", status=Status.PASS)
+        statuses, verified = motion._run_spin(
+            ctx, self.BASELINE["motion"]["spin"], result,
+            self.BASELINE["motion"]["safety"], wheelbase=0.261, track=0.1631)
+        return statuses, verified, result, ctx, rec
+
+    @staticmethod
+    def _motion(dyaw=0.0):
+        return {"ok": True, "dist_m": 0.30, "dyaw_deg": dyaw,
+                "avg_speed": 0.10, "duration": 3.0}
+
+    def test_full_reverse_is_fail(self, monkeypatch):
+        """左转指令 +360°、实测 −360°（完全反向）→ FAIL，不是 PASS。"""
+        statuses, verified, result, ctx, rec = self._run_spin(
+            monkeypatch, [_spin(-360.0)])
+
+        assert any(s is Status.FAIL for s in statuses), statuses
+        assert verified is False
+        names = [m.name for m in result.measurements]
+        assert any("方向" in name for name in names), names
+        direction = next(m for m in result.measurements if "方向" in m.name)
+        assert "方向相反" in str(direction.value), direction.value
+        # 反向是结构性错误：置中止标志，右转不再发指令
+        assert getattr(ctx, "motion_aborted", False) is True
+        assert len(rec.calls) == 1, "方向反了还在转另一个方向"
+        assert ctx.motion_abort_reason == "spin_direction_reversed"
+
+    def test_right_reverse_is_fail_too(self, monkeypatch):
+        """对称性：右转指令 −360°、实测 +360° 也要判失败。
+
+        左圈正常（+360 合格），右圈反向：只跑右圈验证，确保不是只防左转。
+        """
+        from checks import motion
+
+        # 左圈正常（+360 合格）；右圈指令 −360、实测却是 +360 → 反向
+        rec = _ProbeRecorder([_spin(360.0), _spin(360.0)])
+        monkeypatch.setattr(motion, "run_probe", rec)
+        ctx = _FakeCtx(self.BASELINE, "full")
+        result = CheckResult(number=20, title="运动控制", status=Status.PASS)
+        statuses, verified = motion._run_spin(
+            ctx, self.BASELINE["motion"]["spin"], result,
+            self.BASELINE["motion"]["safety"], wheelbase=0.261, track=0.1631)
+
+        assert any(s is Status.FAIL for s in statuses), statuses
+        assert verified is False
+        assert getattr(ctx, "motion_aborted", False) is True
+        assert motion._direction_reversed(-360.0, 360.0) is True
+        assert motion._direction_reversed(-360.0, -358.0) is False
+
+    def test_358_degrees_still_passes(self, monkeypatch):
+        """左转 +360°、实测 +358°（2° 内过冲）→ PASS。不能误杀正常过冲。"""
+        statuses, verified, result, ctx, _ = self._run_spin(
+            monkeypatch, [_spin(358.0), _spin(-358.0)])
+
+        assert all(s is Status.PASS for s in statuses), statuses
+        assert verified is True
+        assert getattr(ctx, "motion_aborted", False) is False
+        assert not any("方向相反" in str(m.value) for m in result.measurements)
+
+    def test_200_degrees_short_is_fail(self, monkeypatch):
+        """左转 +360°、实测 +200°（转不够）→ FAIL（姿态误差 160° ≫ 3°）。"""
+        statuses, verified, result, ctx, _ = self._run_spin(
+            monkeypatch, [_spin(200.0), _spin(-200.0)])
+
+        assert any(s is Status.FAIL for s in statuses), statuses
+        assert verified is False
+        # 转不够不是反向，不该被写成「方向相反」——那是另一类故障
+        assert not any("方向相反" in str(m.value) for m in result.measurements)
+        assert getattr(ctx, "motion_aborted", False) is False
+
+    def test_small_undershoot_is_not_reverse(self, monkeypatch):
+        """354° 是 6° 未到，判 WARN（8° 内），绝不能报「方向相反」。"""
+        statuses, verified, result, _, _ = self._run_spin(
+            monkeypatch, [_spin(354.0), _spin(-354.0)])
+        assert any(s is Status.WARN for s in statuses), statuses
+        assert verified is False
+        assert not any("方向相反" in str(m.value) for m in result.measurements)
+
+    def test_reverse_flag_blocks_later_motion_segments(self, monkeypatch):
+        """打桩验证标志位：置位后 _run_motion / _run_ground / _run_spin 都不发指令。"""
+        from checks import motion
+
+        calls = []
+        monkeypatch.setattr(motion, "run_probe",
+                            lambda *a, **k: calls.append(a))
+        ctx = _FakeCtx(self.BASELINE, "full")
+
+        # 未置位时确实会发（证明下面的断言不是「本来就没人发」）
+        motion._run_motion(ctx, 0.1, 0.0, 1.0, "ground_forward", 0.5, 10.0)
+        assert len(calls) == 1
+
+        motion._mark_motion_aborted(ctx, "spin_direction_reversed")
+        before = len(calls)
+
+        result = CheckResult(number=20, title="运动控制", status=Status.PASS)
+        assert motion._run_motion(ctx, 0.1, 0.0, 1.0, "ground_forward",
+                                  0.5, 10.0) is None
+        motion._run_ground(ctx, self.BASELINE["motion"]["ground"], result,
+                           0.5, 10.0, self.BASELINE["motion"]["safety"],
+                           spin_cfg=self.BASELINE["motion"]["spin"])
+        motion._run_spin(ctx, self.BASELINE["motion"]["spin"], result,
+                         self.BASELINE["motion"]["safety"],
+                         wheelbase=0.261, track=0.1631)
+        assert len(calls) == before, (
+            f"置中止标志后仍发了 {len(calls) - before} 次运动指令"
+        )
+
+    def test_run_reports_direction_opposite_in_summary(self, monkeypatch):
+        """端到端：motion.run() 的 summary 必须直说「方向相反」，且不再转另一侧。"""
+        from checks import motion
+
+        rec = _ProbeRecorder([
+            self._motion(0.015),                     # 微脉冲
+            self._motion(), self._motion(),          # 架空前进 / 后退
+            self._motion(11.0), self._motion(-11.0),  # 架空左 / 右
+            self._motion(), self._motion(),          # 落地前进 / 后退
+            self._motion(11.0), self._motion(-11.0),  # 落地左 / 右
+            _spin(-360.0),                           # 左转整圈：完全反向
+            _spin(-360.0),                           # 占位（不应被取用）
+        ])
+        monkeypatch.setattr(motion, "run_probe", rec)
+        ctx = _FakeCtx(self.BASELINE, "full")
+
+        result = motion.run(ctx)
+
+        assert result.status is Status.FAIL, result.status
+        assert "方向相反" in result.summary, result.summary
+        assert "舵机" in result.detail
+        assert ctx.spin_verified is False
+        spin_calls = [c for c in rec.calls if c[0] == "spin_probe"]
+        assert len(spin_calls) == 1, (
+            f"反向已确认，却仍跑了 {len(spin_calls)} 圈"
+        )
+        assert spin_calls[0][1][4] == "spin_left"
+
+
+# ---------------------------------------------------------------------------
+# PR5 审查 P1-7：运动中 IMU 失联仍继续发指令
+# ---------------------------------------------------------------------------
+
+class TestSpinNoStartAndFeedbackLoss:
+    """运动前两路都要新鲜有限；运动中反馈断了要停车，且报告如实。"""
+
+    BASELINE = TestSpinDirectionGuard.BASELINE
+
+    def _run_spin(self, monkeypatch, responses):
+        from checks import motion
+
+        rec = _ProbeRecorder(responses)
+        monkeypatch.setattr(motion, "run_probe", rec)
+        ctx = _FakeCtx(self.BASELINE, "full")
+        result = CheckResult(number=20, title="运动控制", status=Status.PASS)
+        statuses, verified = motion._run_spin(
+            ctx, self.BASELINE["motion"]["spin"], result,
+            self.BASELINE["motion"]["safety"], wheelbase=0.261, track=0.1631)
+        return statuses, verified, result, ctx, rec
+
+    def test_no_imu_sample_skips_without_moving(self, monkeypatch):
+        """IMU 没有有效样本：探针未发车 → SKIP，reason 点名 IMU。"""
+        probe_reply = {
+            "ok": False, "reason": "no_imu",
+            "detail": "8 秒内只收到 0 帧有效 IMU 姿态（丢弃 120 帧 nan/inf）",
+        }
+        statuses, verified, result, _, rec = self._run_spin(
+            monkeypatch, [probe_reply, dict(probe_reply)])
+
+        assert statuses and all(s is Status.SKIP for s in statuses), statuses
+        assert verified is False
+        assert any("IMU" in str(m.value) for m in result.measurements), \
+            [m.value for m in result.measurements]
+        assert len(rec.calls) == 2  # 两侧都没发车，各留一条证据
+
+    def test_no_odom_sample_names_odom(self, monkeypatch):
+        probe_reply = {"ok": False, "reason": "no_odom",
+                       "detail": "8 秒内只收到 0 帧有效里程计"}
+        statuses, _, result, _, _ = self._run_spin(
+            monkeypatch, [probe_reply, dict(probe_reply)])
+        assert all(s is Status.SKIP for s in statuses), statuses
+        assert any("里程计" in str(m.value) for m in result.measurements)
+
+    def test_feedback_lost_stops_and_skips_second_round(self, monkeypatch):
+        """运动中反馈中断：SKIP（不是 FAIL），且不再转另一侧。"""
+        probe_reply = {
+            "ok": True, "aborted": True, "reached": False,
+            "feedback_lost": True,
+            "anomaly": "反馈中断（IMU 已 2.1 秒没有有效样本），已停车",
+            "imu_yaw_deg": 41.0, "odom_yaw_deg": 52.0,
+            "yaw_diff_deg": 11.0, "closure_m": None, "duration": 2.3,
+            "samples": 120, "imu_source": "orientation",
+        }
+        statuses, verified, result, ctx, rec = self._run_spin(
+            monkeypatch, [probe_reply, _spin(-360.0)])
+
+        assert any(s is Status.SKIP for s in statuses), statuses
+        assert not any(s is Status.FAIL for s in statuses), statuses
+        assert verified is False
+        assert getattr(ctx, "spin_feedback_lost", False) is True
+        assert len(rec.calls) == 1, "反馈断了还在转另一个方向"
+        assert any("反馈中断" in str(m.value) for m in result.measurements)
+
+    def test_probe_self_abort_direction_is_fail_not_skip(self, monkeypatch):
+        """探针自己在圈内发现反向而 aborted：仍要判 FAIL，不能降成「用户中断」SKIP。
+
+        回归：aborted=True 的通用分支先命中就会把方向错误写成「用户中断」。
+        """
+        probe_reply = {
+            "ok": True, "aborted": True, "reached": False,
+            "direction_reversed": True,
+            "reason": "direction_reversed",
+            "anomaly": "转向方向相反：指令 +0 方向，实测航向变化 -34°",
+            "imu_yaw_deg": -34.0, "odom_yaw_deg": -41.0,
+            "yaw_diff_deg": 7.0, "closure_m": None, "duration": 0.5,
+            "samples": 50, "imu_source": "orientation",
+        }
+        statuses, verified, result, ctx, rec = self._run_spin(
+            monkeypatch, [probe_reply, _spin(-360.0)])
+
+        assert any(s is Status.FAIL for s in statuses), statuses
+        assert not any(s is Status.SKIP for s in statuses), (
+            f"方向错误被降级成 SKIP：{statuses}"
+        )
+        assert verified is False
+        assert getattr(ctx, "motion_aborted", False) is True
+        assert ctx.motion_abort_reason == "spin_direction_reversed"
+        assert len(rec.calls) == 1, "反向已确认还在转另一个方向"
+        assert any("方向相反" in str(m.value) for m in result.measurements)
+
+    def test_cancel_token_is_passed_and_unique(self, monkeypatch):
+        """探针必须收到本轮 token；两轮 token 不同（残留文件不会互相误伤）。"""
+        from checks import motion
+
+        rec = _ProbeRecorder([_spin(360.0), _spin(-360.0),
+                              _spin(360.0), _spin(-360.0)])
+        monkeypatch.setattr(motion, "run_probe", rec)
+        ctx = _FakeCtx(self.BASELINE, "full")
+        result = CheckResult(number=20, title="运动控制", status=Status.PASS)
+        run = lambda: motion._run_spin(  # noqa: E731
+            ctx, self.BASELINE["motion"]["spin"], result,
+            self.BASELINE["motion"]["safety"], wheelbase=0.261, track=0.1631)
+        run()
+        first = [c[1][8] for c in rec.calls]
+        run()
+        second = [c[1][8] for c in rec.calls[len(first):]]
+
+        assert all(token for token in first + second), first + second
+        assert set(first) != set(second), (
+            f"两轮用了同一 token：{first} / {second}"
+        )
+        # 中止文件路径也要跟着 token 走
+        assert motion._abort_file(ctx) == f"/tmp/tt_spin_abort_{ctx.spin_abort_token}"
+
+    def test_no_hardcoded_abort_path(self):
+        """源码里不能再出现固定路径的 touch。"""
+        from core.paths import resource_path
+        src = resource_path("checks/motion.py").read_text(encoding="utf-8")
+        assert 'touch /tmp/tt_spin_abort"' not in src, (
+            "仍在 touch 固定路径：上一轮的残留令牌会让本轮立刻误停"
+        )
+        runner_src = resource_path("core/runner.py").read_text(encoding="utf-8")
+        assert 'touch /tmp/tt_spin_abort"' not in runner_src
+
+
+# ---------------------------------------------------------------------------
+# PR5 审查 P1-7：探针本体（替身 rospy 驱动）
+# ---------------------------------------------------------------------------
+
+def _imu_msg(yaw_deg):
+    import math
+    import types
+
+    yaw = math.radians(yaw_deg)
+    q = types.SimpleNamespace(x=0.0, y=0.0,
+                             z=math.sin(yaw / 2.0), w=math.cos(yaw / 2.0))
+    gyro = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+    return types.SimpleNamespace(orientation=q, angular_velocity=gyro)
+
+
+def _odom_msg(yaw_deg, x=0.0, y=0.0):
+    import math
+    import types
+
+    yaw = math.radians(yaw_deg)
+    q = types.SimpleNamespace(x=0.0, y=0.0,
+                             z=math.sin(yaw / 2.0), w=math.cos(yaw / 2.0))
+    pos = types.SimpleNamespace(x=x, y=y, z=0.0)
+    pose = types.SimpleNamespace(position=pos, orientation=q)
+    return types.SimpleNamespace(pose=types.SimpleNamespace(pose=pose))
+
+
+def _parse_probe_result(text):
+    import json
+
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("RESULT "):
+            return json.loads(line[len("RESULT "):])
+    raise AssertionError(f"探针没有输出 RESULT 行，实际输出：{text!r}")
+
+
+def _run_spin_probe(monkeypatch, capsys, abort_prefix, script,
+                    token="tok", target="360"):
+    """在本地跑 probes/spin_probe.py 的 main()，用替身 rospy 驱动两路数据。
+
+    `script(elapsed_sec) -> (imu_yaw_deg | None, odom_yaw_deg | None)`：
+    返回 None 表示这一路这一拍没有数据（模拟断流）。
+    返回 (payload, published)：payload 是探针的 RESULT；
+    published 是 cmd 话题上实际发出去的 (speed, steering_angle) 序列。
+    """
+    import sys
+    import time
+    import types
+
+    clock = {"t": 1000.0}
+
+    published = []
+    subs = {}
+    t0 = {"v": clock["t"]}
+
+    class _Drive:
+        def __init__(self):
+            self.speed = 0.0
+            self.steering_angle = 0.0
+
+    class _Pub:
+        def get_num_connections(self):
+            return 1
+
+        def publish(self, msg):
+            published.append((float(msg.speed), float(msg.steering_angle)))
+
+    def deliver():
+        # 车停住后航向不再变化：已发过零速就不再累积（替身也要符合物理）
+        if published and published[-1][0] == 0.0:
+            return
+        imu_yaw, odom_yaw = script(clock["t"] - t0["v"])
+        if odom_yaw is not None and "Odometry" in subs:
+            subs["Odometry"](_odom_msg(odom_yaw))
+        if imu_yaw is not None and "Imu" in subs:
+            subs["Imu"](_imu_msg(imu_yaw))
+
+    def sleep(seconds):
+        clock["t"] += float(seconds)
+        deliver()
+
+    class _Rate:
+        def __init__(self, hz):
+            self.dt = 1.0 / float(hz)
+
+        def sleep(self):
+            clock["t"] += self.dt
+            deliver()
+
+    rospy = types.ModuleType("rospy")
+    rospy.init_node = lambda *a, **k: None
+    rospy.Publisher = lambda *a, **k: _Pub()
+    rospy.Subscriber = lambda topic, typ, cb, queue_size=10: \
+        subs.__setitem__(typ.__name__, cb)
+    rospy.sleep = sleep
+    rospy.Rate = _Rate
+    rospy.is_shutdown = lambda: False
+
+    ack = types.ModuleType("ackermann_msgs")
+    ack_msg = types.ModuleType("ackermann_msgs.msg")
+    ack_msg.AckermannDrive = _Drive
+    ack.msg = ack_msg
+    nav = types.ModuleType("nav_msgs")
+    nav_msg = types.ModuleType("nav_msgs.msg")
+    nav_msg.Odometry = type("Odometry", (), {})
+    nav.msg = nav_msg
+    sen = types.ModuleType("sensor_msgs")
+    sen_msg = types.ModuleType("sensor_msgs.msg")
+    sen_msg.Imu = type("Imu", (), {})
+    sen.msg = sen_msg
+
+    for name, mod in (("rospy", rospy), ("ackermann_msgs", ack),
+                      ("ackermann_msgs.msg", ack_msg), ("nav_msgs", nav),
+                      ("nav_msgs.msg", nav_msg), ("sensor_msgs", sen),
+                      ("sensor_msgs.msg", sen_msg)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    from core.paths import resource_path
+    src = resource_path("probes/spin_probe.py").read_text(encoding="utf-8")
+    ns = {"__name__": "spin_probe_under_test"}
+    exec(compile(src, "spin_probe", "exec"), ns)
+    # 只替掉探针自己的 time 绑定，不改全局 time 模块（避免影响 pytest）
+    shim = types.ModuleType("time")
+    shim.monotonic = lambda: clock["t"]
+    shim.sleep = lambda seconds: None
+    ns["time"] = shim
+    # 中止文件落在临时目录，测试不碰真实 /tmp
+    ns["ABORT_PREFIX"] = str(abort_prefix)
+
+    monkeypatch.setattr(sys, "argv", [
+        "spin_probe.py", "0.12", "0.35", target, "90", "spin_left",
+        "/cmd", "/odom", "/imu", token,
+    ])
+    ns["main"]()
+    return _parse_probe_result(capsys.readouterr().out), published
+
+
+class TestSpinProbeGuards:
+    """探针本体的三道闸：运动前样本质检、运动中看门狗、中止令牌。"""
+
+    def test_imu_all_nan_never_publishes(self, monkeypatch, capsys, tmp_path):
+        """IMU 全是 nan：一帧都不该发，reason 点名 IMU（打桩确认没发 cmd）。"""
+        nan = float("nan")
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, tmp_path / "tt_spin_abort",
+            lambda elapsed: (nan, 0.0))
+
+        assert published == [], f"IMU 全 nan 却发了指令：{published[:5]}"
+        assert payload["ok"] is False
+        assert payload["reason"] == "no_imu", payload
+        assert "IMU" in payload["detail"]
+
+    def test_odom_all_nan_never_publishes(self, monkeypatch, capsys, tmp_path):
+        nan = float("nan")
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, tmp_path / "tt_spin_abort",
+            lambda elapsed: (0.0, nan))
+
+        assert published == []
+        assert payload["ok"] is False
+        assert payload["reason"] == "no_odom", payload
+
+    def test_feedback_loss_stops_the_car(self, monkeypatch, capsys, tmp_path):
+        """运动中两路同时断流 → 立刻停车、aborted、reason=feedback_lost。"""
+        def script(elapsed):
+            if elapsed < 0.5:
+                return (elapsed * 100.0, elapsed * 100.0)
+            return (None, None)
+
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, tmp_path / "tt_spin_abort", script)
+
+        assert payload["ok"] is True
+        assert payload["feedback_lost"] is True, payload
+        assert payload["aborted"] is True
+        assert payload["reason"] == "feedback_lost", payload
+        assert "反馈中断" in payload["anomaly"]
+        assert payload["duration"] < 90, "看门狗没生效，转到了超时"
+        # 停车：最后发出的一定是零速 + 回正
+        assert published, "一段指令都没发，测不到停车"
+        assert published[-1] == (0.0, 0.0), published[-3:]
+        assert any(speed == 0.0 for speed, _ in published)
+
+    def test_one_channel_lost_also_stops(self, monkeypatch, capsys, tmp_path):
+        """只断 IMU、odom 继续：仍要停车（方向控制量没了，不能盲转）。"""
+        def script(elapsed):
+            if elapsed < 0.5:
+                return (elapsed * 100.0, elapsed * 100.0)
+            return (None, elapsed * 100.0)
+
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, tmp_path / "tt_spin_abort", script)
+
+        assert payload["feedback_lost"] is True, payload
+        assert "IMU" in payload["anomaly"]
+        assert published[-1] == (0.0, 0.0)
+
+    def test_opposite_yaw_aborts_early(self, monkeypatch, capsys, tmp_path):
+        """指令左转，实测航向反向增长 → 提前 aborted，原因写「方向相反」。"""
+        def script(elapsed):
+            return (-elapsed * 100.0, -elapsed * 100.0)
+
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, tmp_path / "tt_spin_abort", script)
+
+        assert payload["direction_reversed"] is True, payload
+        assert payload["aborted"] is True
+        assert payload["reached"] is False
+        assert payload["reason"] == "direction_reversed", payload
+        assert "方向相反" in payload["anomaly"]
+        # 反向 30° 就收手，不该转满一整圈
+        assert abs(payload["imu_yaw_deg"]) < 90, payload["imu_yaw_deg"]
+        assert published[-1] == (0.0, 0.0)
+
+    def test_normal_turn_still_reaches(self, monkeypatch, capsys, tmp_path):
+        """回归：正常左转 360° 仍判 reached，不能被方向校验误杀。"""
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, tmp_path / "tt_spin_abort",
+            lambda elapsed: (elapsed * 100.0, elapsed * 129.0))
+
+        assert payload["ok"] is True
+        assert payload["reached"] is True, payload
+        assert payload["aborted"] is False
+        assert payload["direction_reversed"] is False
+        assert payload["imu_yaw_deg"] >= 360.0
+
+    def test_leftover_token_from_previous_run_is_ignored(
+            self, monkeypatch, capsys, tmp_path):
+        """上一轮的中止文件不能影响本轮（不同 token）。"""
+        prefix = tmp_path / "tt_spin_abort"
+        stale = tmp_path / "tt_spin_abort_previous"
+        stale.write_text("x", encoding="utf-8")
+
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, prefix,
+            lambda elapsed: (elapsed * 100.0, elapsed * 129.0),
+            token="current")
+
+        assert payload["aborted"] is False, payload
+        assert payload["reached"] is True, payload
+        assert published, "本轮一启动就停了 —— 被上一轮的令牌误伤"
+        assert stale.exists(), "删掉了别人的中止文件"
+
+    def test_own_stale_token_is_cleared_at_start(
+            self, monkeypatch, capsys, tmp_path):
+        """本轮自己的旧标志会在启动时清掉（不能因为上一段异常而卡住下一段）。
+
+        反过来验证：防误伤不能变成「永不响应中止」。运行中产生的标志
+        仍会被停车循环看到（`test_own_abort_file_stops_mid_run`）。
+        """
+
+        prefix = tmp_path / "tt_spin_abort"
+        (tmp_path / "tt_spin_abort_current").write_text("x", encoding="utf-8")
+
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, prefix,
+            lambda elapsed: (elapsed * 100.0, elapsed * 129.0),
+            token="current")
+
+        # 启动时会先清掉自己的旧标志，所以这里应当正常转完
+        assert payload["reached"] is True, payload
+
+    def test_own_abort_file_stops_mid_run(
+            self, monkeypatch, capsys, tmp_path):
+        """用户点停止：本轮自己的中止文件一旦出现，立刻停车退出。
+
+        这是防误伤改动的反向回归：token 隔离不能把「真中止」也弄失效。
+        """
+        prefix = tmp_path / "tt_spin_abort"
+        own = tmp_path / "tt_spin_abort_current"
+
+        def script(elapsed):
+            if elapsed > 1.0:
+                own.write_text("stop", encoding="utf-8")
+            return (elapsed * 100.0, elapsed * 129.0)
+
+        payload, published = _run_spin_probe(
+            monkeypatch, capsys, prefix, script, token="current")
+
+        assert payload["aborted"] is True, payload
+        assert payload["reason"] == "user_abort", payload
+        assert payload["reached"] is False
+        assert payload["duration"] < 90, "中止文件没生效，转到了超时"
+        assert published[-1] == (0.0, 0.0)
+
+    def test_probe_uses_monotonic_clock(self):
+        """计时不能用 time.time()：NTP 跳变会让超时失效。
+
+        用 AST 而不是字符串匹配：文档里提到这个函数不算调用。
+        """
+        import ast
+        from core.paths import resource_path
+
+        src = resource_path("probes/spin_probe.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        clock_calls = []
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Attribute) and node.attr in ("time", "now")
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "time"):
+                clock_calls.append(node.attr)
+            if (isinstance(node, ast.Attribute) and node.attr == "now"
+                    and isinstance(node.value, ast.Attribute)
+                    and node.value.attr == "Time"):
+                clock_calls.append("Time.now")
+        assert clock_calls == [], f"探针仍在用墙钟计时：{clock_calls}"
+        assert "time.monotonic()" in src
+
+    def test_abort_path_is_per_run(self):
+        import sys
+        import types
+        from core.paths import resource_path
+
+        for name in ("rospy", "ackermann_msgs", "ackermann_msgs.msg",
+                     "nav_msgs", "nav_msgs.msg", "sensor_msgs",
+                     "sensor_msgs.msg"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+
+        src = resource_path("probes/spin_probe.py").read_text(encoding="utf-8")
+        head = src.split("def wrap(")[0]
+        ns = {"__name__": "spinmod"}
+        exec(compile(head, "spin_probe", "exec"), ns)
+
+        assert ns["abort_path"]("abc") == "/tmp/tt_spin_abort_abc"
+        assert ns["abort_path"]("xyz") != ns["abort_path"]("abc")
+        # 不传 token（手工调试）才退回固定路径
+        assert ns["abort_path"]("") == "/tmp/tt_spin_abort"
+
+    def test_helper_thresholds(self):
+        import sys
+        import types
+        from core.paths import resource_path
+
+        for name in ("rospy", "ackermann_msgs", "ackermann_msgs.msg",
+                     "nav_msgs", "nav_msgs.msg", "sensor_msgs",
+                     "sensor_msgs.msg"):
+            sys.modules.setdefault(name, types.ModuleType(name))
+
+        src = resource_path("probes/spin_probe.py").read_text(encoding="utf-8")
+        head = src.split("def wrap(")[0]
+        ns = {"__name__": "spinmod"}
+        exec(compile(head, "spin_probe", "exec"), ns)
+
+        reversed_ = ns["direction_reversed"]
+        assert reversed_(1.0, -360.0) is True
+        assert reversed_(1.0, 358.0) is False
+        assert reversed_(1.0, -29.0) is False      # 阈值内的小抖动不算反
+        assert reversed_(-1.0, 360.0) is True
+        assert reversed_(-1.0, -360.0) is False
+        assert ns["FEEDBACK_TIMEOUT_SEC"] == 2.0
+        assert ns["finite_all"]((1.0, 2.0))
+        assert not ns["finite_all"]((1.0, float("nan")))
+        assert not ns["finite_all"]((float("inf"),))
+
+
+# ---------------------------------------------------------------------------
+# PR5 审查 P1-7：核心取消链三态
+# ---------------------------------------------------------------------------
+
+class TestCancelChainThreeState:
+    """cancel_requested / stop_sent / stop_confirmed 三态如实记账。
+
+    旧版只要 SSH **连上**就写 `stop_ok = True`：abort 文件与零速命令
+    双双失败时界面仍显示「零速已发送」，不会提示用遥控器接管。
+    """
+
+    def _runner(self, token=None):
+        from core.runner import Runner
+
+        runner = Runner(host="10.0.0.9", user="u", password="p")
+        runner.profile = get_profile()
+        runner.record_dir = None
+
+        class _Ctx:
+            cancel_requested = False
+
+        ctx = _Ctx()
+        if token is not None:
+            ctx.spin_abort_token = token
+        runner._ctx = ctx
+        return runner, ctx
+
+    @staticmethod
+    def _patch_remote(monkeypatch, responder, connect_error=None):
+        from core.ssh import CommandResult
+
+        calls = []
+
+        class _Remote:
+            def __init__(self, host, user, password, timeout=6):
+                self.host = host
+
+            def connect(self):
+                if connect_error is not None:
+                    raise connect_error
+                return self
+
+            def run(self, cmd, timeout=60, record=True):
+                calls.append(cmd)
+                code, out = responder(cmd)
+                return CommandResult(command=cmd, exit_code=code,
+                                     stdout=out, stderr="",
+                                     duration_sec=0.01)
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("core.ssh.Remote", _Remote)
+        return calls
+
+    def test_all_commands_failing_is_not_stop_ok(self, monkeypatch):
+        runner, _ = self._runner("tok1")
+        self._patch_remote(monkeypatch, lambda cmd: (1, ""))
+
+        requested, stop_ok = runner.request_cancel()
+
+        assert requested is True
+        assert stop_ok is False, "SSH 连上但零速全失败，不能报 stop_ok=True"
+        state = runner.cancel_state
+        assert state["cancel_requested"] is True
+        assert state["stop_sent"] is False
+        assert state["stop_confirmed"] is False
+        assert state["abort_file_ok"] is False
+        assert state["zero_speed_ok"] == 0
+        assert state["zero_speed_attempts"] == 2
+        assert "零速命令全部失败" in state["detail"], state
+        assert "停车未确认" in runner.report.aborted_reason
+
+    def test_stop_confirmed_when_every_step_ok(self, monkeypatch):
+        runner, _ = self._runner("tok2")
+
+        def responder(cmd):
+            if "rostopic echo" in cmd:
+                return (0, "header:\n  seq: 1\n---")
+            return (0, "publishing and latching message. Press ctrl-C to terminate")
+
+        self._patch_remote(monkeypatch, responder)
+        requested, stop_ok = runner.request_cancel()
+
+        assert requested is True
+        assert stop_ok is True
+        state = runner.cancel_state
+        assert state["stop_sent"] is True
+        assert state["stop_confirmed"] is True
+        assert state["zero_speed_ok"] == 2
+        assert state["feedback_ok"] is True
+        assert runner.report.aborted_reason == ""
+
+    def test_abort_file_failure_is_reported(self, monkeypatch):
+        runner, _ = self._runner("tok3")
+
+        def responder(cmd):
+            if cmd.startswith("touch "):
+                return (1, "")
+            if "rostopic echo" in cmd:
+                return (0, "---")
+            return (0, "ok")
+
+        self._patch_remote(monkeypatch, responder)
+        _, stop_ok = runner.request_cancel()
+
+        assert stop_ok is False
+        assert runner.cancel_state["stop_sent"] is False
+        assert "中止文件发送失败" in runner.cancel_state["detail"]
+
+    def test_zero_speed_failure_is_reported(self, monkeypatch):
+        runner, _ = self._runner("tok4")
+
+        def responder(cmd):
+            if cmd.startswith("touch "):
+                return (0, "")
+            if "rostopic echo" in cmd:
+                return (0, "---")
+            return (1, "")
+
+        self._patch_remote(monkeypatch, responder)
+        _, stop_ok = runner.request_cancel()
+
+        assert stop_ok is False
+        assert runner.cancel_state["stop_sent"] is False
+        assert "零速命令全部失败" in runner.cancel_state["detail"]
+
+    def test_no_chassis_feedback_is_not_confirmed(self, monkeypatch):
+        runner, _ = self._runner("tok5")
+
+        def responder(cmd):
+            if "rostopic echo" in cmd:
+                return (0, "")     # 退出码 0 但没数据 = 没反馈
+            return (0, "ok")
+
+        self._patch_remote(monkeypatch, responder)
+        _, stop_ok = runner.request_cancel()
+
+        assert stop_ok is False
+        assert runner.cancel_state["stop_sent"] is True
+        assert runner.cancel_state["stop_confirmed"] is False
+        assert "底盘无反馈" in runner.cancel_state["detail"]
+
+    def test_connect_failure_is_reported(self, monkeypatch):
+        runner, _ = self._runner("tok6")
+        self._patch_remote(monkeypatch, lambda cmd: (0, ""),
+                           connect_error=RuntimeError("no route"))
+
+        requested, stop_ok = runner.request_cancel()
+
+        assert requested is True
+        assert stop_ok is False
+        assert runner.cancel_state["failed_at"] == "connect"
+        assert "SSH 连接失败" in runner.cancel_state["detail"]
+        assert "停车未确认" in runner.report.aborted_reason
+
+    def test_touch_uses_round_token(self, monkeypatch):
+        runner, _ = self._runner("abc123")
+        calls = self._patch_remote(monkeypatch, lambda cmd: (0, "---"))
+
+        runner.request_cancel()
+
+        touches = [c for c in calls if c.startswith("touch ")]
+        assert touches == ["touch /tmp/tt_spin_abort_abc123"], touches
+        assert runner.cancel_state["abort_file"] == "/tmp/tt_spin_abort_abc123"
+
+    def test_no_token_means_no_touch(self, monkeypatch):
+        """没有本轮 token 时不碰固定路径（它会误伤下一轮）。"""
+        runner, _ = self._runner(None)
+        calls = self._patch_remote(monkeypatch, lambda cmd: (0, "---"))
+
+        runner.request_cancel()
+
+        assert not [c for c in calls if c.startswith("touch ")], calls
+        assert runner.cancel_state["abort_file"] == ""
+
+    def test_should_abort_keeps_stop_failure_note(self, monkeypatch):
+        """_should_abort 不能把「停车未确认」抹成一句「用户手动停止」。"""
+        runner, _ = self._runner("tok7")
+        self._patch_remote(monkeypatch, lambda cmd: (1, ""))
+
+        runner.request_cancel()
+        assert runner._should_abort() is True
+        assert "停车未确认" in runner.report.aborted_reason
+        assert "零速命令全部失败" in runner.report.aborted_reason
+
+    def test_cancel_without_ctx_is_still_safe(self):
+        runner, _ = self._runner("tok8")
+        runner._ctx = None
+        assert runner.request_cancel() == (False, False)

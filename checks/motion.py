@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import math
+import uuid
 
 from core.geometry import (correct_for_slip, expected_slip, slip_ratio,
                            steer_from_measurement, summarize)
@@ -30,6 +31,13 @@ from core.verdict import (CheckResult, Status, judge_all, judge_displacement,
                           judge_repeats)
 
 from ._util import run_probe
+
+# 转圈探针的中止标志前缀。真实路径是 <前缀>_<本轮 token>，见 _abort_file()。
+SPIN_ABORT_PREFIX = "/tmp/tt_spin_abort"
+
+# 实测航向与指令方向相反超过这个角度就判结构性错误。
+# 30° 足以排除静止抖动，又远小于一圈 360°，不会误伤正常过冲（实测过冲 <1°）。
+DIRECTION_REVERSE_DEG = 30.0
 
 
 def run(ctx) -> CheckResult:
@@ -131,6 +139,10 @@ def run(ctx) -> CheckResult:
     bench_statuses, bench_ok = _run_bench(ctx, bench_cfg, result, max_speed, max_dur)
     sub_statuses.extend(bench_statuses)
 
+    # 架空段已经能看出左右转向同向（一侧反了）—— 不让它落地，也不接着跑。
+    if _motion_aborted(ctx):
+        return _abort_result(ctx, result)
+
     if level != "full":
         result.status = judge_all(sub_statuses)
         if result.status is Status.PASS:
@@ -149,12 +161,15 @@ def run(ctx) -> CheckResult:
         result.summary = "架空段未通过，已跳过落地段（避免让异常的车落地行驶）"
         return result
 
-    # 架空段通过，若用户要跑落地段，先提醒把车放下
     # 已请求停止则不弹框，直接结束（审查指出：否则点了停止还会弹框并卡 600 秒）
     if _cancelled(ctx):
         result.status = judge_all(sub_statuses)
         result.summary = "用户手动停止，落地段未执行"
         return result
+
+    # 结构性错误（架空段左右转向同向 = 有一侧接线反了）：不让它落地跑。
+    if _motion_aborted(ctx):
+        return _abort_result(ctx, result)
 
     pause = getattr(ctx, "pause_for_ground", None)
     if pause is not None:
@@ -191,6 +206,10 @@ def run(ctx) -> CheckResult:
     ctx.spin_verified = spin_ok
 
     result.status = judge_all(sub_statuses)
+    if _motion_aborted(ctx):
+        # 结构性错误不能淹在「存在失败项」里：司机/产线要知道去查舵机接线与参数符号，
+        # 而不是去猜是哪一段的速度不准。
+        return _abort_result(ctx, result)
     if result.status is Status.PASS:
         result.summary = "架空段与落地段全部通过"
     elif result.status is Status.WARN:
@@ -299,6 +318,8 @@ def _run_bench(ctx, cfg, result, max_speed, max_dur):
                 ok = False
                 result.add("转向方向", "左右同向（异常）",
                            note="两个方向应产生相反的 yaw 变化")
+                # 结构性错误：后续落地段不再发指令（舵机接线反时跑得越多、越危险）
+                _mark_motion_aborted(ctx, "bench_steer_same_direction")
             else:
                 result.add("转向方向", "左右相反（正确）")
 
@@ -325,7 +346,7 @@ def _run_ground(ctx, cfg, result, max_speed, max_dur, safety=None,
         ("落地·后退", "reverse", "reverse_speed", "reverse_duration",
          "reverse_expected_m", "reverse_tolerance"),
     ):
-        if _cancelled(ctx):
+        if _stop_requested(ctx):
             return statuses, False
         speed = float(cfg.get(speed_key, 0.10))
         duration = float(cfg.get(dur_key, 3.0))
@@ -335,7 +356,7 @@ def _run_ground(ctx, cfg, result, max_speed, max_dur, safety=None,
         data = _run_motion(ctx, speed=speed, steer=0.0, duration=duration,
                            label=f"ground_{key}", max_speed=max_speed,
                            max_dur=max_dur)
-        if _cancelled(ctx):
+        if _stop_requested(ctx):
             return statuses, False
         if data is None:
             result.add(label, "无返回")
@@ -361,12 +382,12 @@ def _run_ground(ctx, cfg, result, max_speed, max_dur, safety=None,
     tol_yaw = float(cfg.get("steer_tolerance_deg", 6.0))
     magnitudes = []
     for label, angle in (("落地·左转", steer), ("落地·右转", -steer)):
-        if _cancelled(ctx):
+        if _stop_requested(ctx):
             return statuses, False
         data = _run_motion(ctx, speed=float(cfg.get("forward_speed", 0.10)),
                            steer=angle, duration=dur, label=label,
                            max_speed=max_speed, max_dur=max_dur)
-        if _cancelled(ctx):
+        if _stop_requested(ctx):
             return statuses, False
         if data is None:
             result.add(label, "无返回")
@@ -412,7 +433,7 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
     warn_at = float(spin.get("yaw_warn_deg", 30.0))
     closure_warn = float(spin.get("closure_warn_m", 0.30))
     # 打滑率允许偏离理论值的幅度（百分点）。
-    # 四驱同速的阿克曼车转弯必然打滑，理论值由几何算出；
+    # 带差速器的四驱阿克曼车转弯时仍有可观打滑，理论值由经验公式算出；
     # 超出这个带宽才说明轮胎磨损、地面油污或某轮卡死。
     slip_tol = float(spin.get("slip_tolerance_pct", 15.0))
     # 轮距（左右轮中心距）由调用方从 motion 顶层传入。
@@ -428,7 +449,7 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
                          f"转角 {math.degrees(abs(steer)):.1f}°；"
                          f"内外轮 {theory_slip['lateral_pct']:.0f}% + "
                          f"前后轴 {theory_slip['fore_aft_pct']:.0f}%。"
-                         f"四驱同速导致，不是故障"))
+                         f"带差速器的四驱仍有此打滑量，不是故障"))
 
     hard_speed = float(safety.get("spin_max_speed_mps", 0.25))
     hard_seconds = float(safety.get("spin_max_seconds", 120.0))
@@ -439,9 +460,15 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
     statuses = []
     verified_all = True
 
+    # 本轮独享的取消令牌：中止文件是 /tmp/tt_spin_abort_<token>。
+    # 固定文件名会被上一轮的残留文件误伤 —— 新一轮一转圈就「看到」中止标志，
+    # 还没发指令就退出（PR5 审查 P1-7）。runner 的取消链读同一个属性去 touch。
+    token = _new_abort_token(ctx)
+
     for side, angle, label in (("左", steer, "spin_left"),
                                ("右", -steer, "spin_right")):
-        if _cancelled(ctx):
+        # 方向反了是结构性错误，右转不再发指令（与「用户取消」区分开）。
+        if _stop_requested(ctx):
             statuses.append(Status.SKIP)
             verified_all = False
             continue
@@ -451,7 +478,7 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
             ctx, "spin_probe",
             f"{speed}", f"{angle}", f"{signed_target}", f"{max_seconds}", label,
             ctx.profile.ros.topic("cmd"), ctx.profile.ros.topic("odom"),
-            ctx.profile.ros.topic("imu"),
+            ctx.profile.ros.topic("imu"), token,
             timeout=int(max_seconds) + 40,
         )
 
@@ -464,6 +491,16 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
         if not data or not data.get("ok"):
             reason = (data or {}).get("reason", "")
             detail = (data or {}).get("detail", "")
+            if reason in ("no_imu", "no_odom"):
+                # 探针在运动前就拒发指令：任一路没有「新鲜且有限」的样本。
+                # 这不是「测了不合格」，而是「没法测」—— 记 SKIP，并写明是哪一路。
+                channel = "IMU" if reason == "no_imu" else "里程计"
+                result.add(f"{side}转整圈", f"未发车：{channel}无有效样本")
+                if detail:
+                    ctx.say(f"       ⚠ {side}转未发车：{detail}")
+                statuses.append(Status.SKIP)
+                verified_all = False
+                continue
             result.add(f"{side}转整圈", f"失败（{reason or '无返回'}）")
             if detail:
                 ctx.say(f"       ⚠ {side}转：{detail}")
@@ -472,6 +509,30 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
             continue
 
         if data.get("aborted"):
+            anomaly = data.get("anomaly") or ""
+            if data.get("direction_reversed") or data.get("reason") == \
+                    "direction_reversed":
+                # 探针在圈内就发现反向（比上位机看到结果更早）：
+                # 这仍是结构性错误，不能因为探针“自己停了”就降级成「用户中断」SKIP。
+                result.add(f"{side}转方向", "方向相反（异常）",
+                           expected=f"与指令 {signed_target:+.0f}° 同向",
+                           note=(anomaly or "探针实测航向与指令方向相反") +
+                                "；结构性错误，停止后续运动段")
+                statuses.append(Status.FAIL)
+                verified_all = False
+                _mark_motion_aborted(ctx, "spin_direction_reversed")
+                ctx.say(f"       ❌ {side}转方向相反：{anomaly}"
+                        " —— 结构性错误，停止后续运动段")
+                break
+            if data.get("feedback_lost"):
+                # 运动中反馈断了：探针已停发指令并发零速。
+                # 不接着转另一个方向 —— 断流的是传感器，不是这一圈。
+                result.add(f"{side}转整圈",
+                           f"反馈中断（{anomaly or 'IMU/里程计断流'}）")
+                statuses.append(Status.SKIP)
+                verified_all = False
+                ctx.spin_feedback_lost = True
+                break
             result.add(f"{side}转整圈", "用户中断")
             statuses.append(Status.SKIP)
             verified_all = False
@@ -498,16 +559,22 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
 
         # ---- 主判据：车体姿态确实转够了 ----
         # 这是唯一直接测量、不受打滑污染的指标：IMU 测的是车体姿态角。
-        # 旧版拿 IMU 与 odom 的差值判 PASS/FAIL，而四驱同速的阿克曼车
+        # 旧版拿 IMU 与 odom 的差值判 PASS/FAIL，而带差速器的四驱阿克曼车
         # **必然**打滑 29%，差值常年 100°+ —— 等于用一个物理上达不到的
         # 标准判它失败。2026-11-10 实测：IMU 转 360.68°（过冲 0.68°，准），
         # 但 odom 463.28°，差 102.6°。
+        #
+        # 误差必须**带符号**算：`abs(abs(imu) - abs(target))` 让「左转指令 +360°、
+        # 实测 −360°」的误差也等于 0，四圈全反向照样四个 PASS + verified=True，
+        # 进而释放 IMU/里程计的待验证状态（PR5 审查 P1-6）。
+        reversed_direction = (imu_deg is not None
+                              and _direction_reversed(signed_target, imu_deg))
         if imu_deg is not None:
-            imu_err = abs(abs(imu_deg) - abs(target))
+            imu_err = abs(imu_deg - signed_target)
             result.add(f"{side}转姿态误差", f"{imu_err:.2f}", "°",
                        expected=f"≤ {tol:.0f}°",
                        note=(f"IMU 实测 {imu_deg:+.1f}° 相对目标 "
-                             f"{signed_target:+.0f}° 的偏差"))
+                             f"{signed_target:+.0f}° 的偏差（带符号）"))
             st = judge_max_only(imu_err, tol, warn_at)
             statuses.append(st)
             if st is not Status.PASS:
@@ -516,8 +583,24 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
             statuses.append(Status.SKIP)
             verified_all = False
 
+        # ---- 方向校验：允许过冲，不许反向 ----
+        # 反向不是精度问题，是结构性错误：舵机接线反了、参数符号错了。
+        # 继续转另一侧只会让错误数据进报告，所以置中止标志、立刻收手。
+        if reversed_direction:
+            result.add(f"{side}转方向", "方向相反（异常）",
+                       expected=f"与指令 {signed_target:+.0f}° 同向",
+                       note=("实测航向与指令方向相反 ≥ "
+                             f"{DIRECTION_REVERSE_DEG:.0f}°：结构性错误，"
+                             "停止后续运动段"))
+            statuses.append(Status.FAIL)
+            verified_all = False
+            _mark_motion_aborted(ctx, "spin_direction_reversed")
+            ctx.say(f"       ❌ {side}转方向相反：指令 {signed_target:+.0f}°，"
+                    f"实测 {imu_deg:+.1f}° —— 结构性错误，停止后续运动段")
+            break
+
         # ---- 打滑率：与几何理论值对比，不是「越小越好」----
-        # 四驱同速 + 单舵机的结构决定了转弯必然打滑，理论值由
+        # 带差速器的四驱 + 单舵机 + 前后轴无差速仍会打滑，理论值由
         # `expected_slip()` 按轴距/轮距/转角算出。偏离过多才说明异常
         # （轮胎磨损、地面油污、某轮卡死）。
         #
@@ -536,7 +619,7 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
                 expected=f"理论 {theory_slip['total_pct']:.0f}% ± {slip_tol:.0f}",
                 note=(f"内外轮差 {theory_slip['lateral_pct']:.0f}% + "
                       f"前后轴差 {theory_slip['fore_aft_pct']:.0f}%；"
-                      f"四驱同速导致，不是故障；此值反映地面摩擦，"
+                      f"带差速器的四驱仍有此打滑量，不是故障；此值反映地面摩擦，"
                       f"不影响 IMU 姿态精度判定"))
             st = judge_max_only(abs(dev), slip_tol, slip_tol * 2)
             statuses.append(st)
@@ -562,7 +645,7 @@ def _run_spin(ctx, spin_cfg, result, safety, wheelbase=0.0, track=0.0):
             # 因为位移来自转弯中心漂移，不是半径差。留作人工判断与历史对比。
             result.add(
                 f"{side}转闭合误差", f"{closure:.3f}", "m",
-                note="转完一圈回到起点的距离；四驱同速必打滑，此项不参与判定")
+                note="转完一圈回到起点的距离；带差速器的四驱仍会打滑，此项不参与判定")
 
         # ---- 几何反推：把「指令转向角」换成「真实转向角」----
         # MCU 不回传舵机角度，只能用 IMU 实测角速度间接反推。
@@ -618,6 +701,84 @@ def _cancelled(ctx) -> bool:
     return bool(getattr(ctx, "cancel_requested", False))
 
 
+def _motion_aborted(ctx) -> bool:
+    """结构性错误（如转向方向相反）后置位，后续运动段一律不再发指令。
+
+    与用户取消分开记：两者都会停车，但报告里要写清原因，
+    把「舵机接线反了」写成「用户手动停止」会让人找不到故障。
+    """
+    return bool(getattr(ctx, "motion_aborted", False))
+
+
+def _stop_requested(ctx) -> bool:
+    """任何「不该再动车」的理由：用户取消，或已判定结构性错误。"""
+    return _cancelled(ctx) or _motion_aborted(ctx)
+
+
+def _mark_motion_aborted(ctx, reason: str) -> None:
+    """置中止标志。后续 _run_motion / 各段入口看到它就不再发指令。"""
+    try:
+        ctx.motion_aborted = True
+        ctx.motion_abort_reason = reason
+    except Exception:
+        pass
+
+
+def _abort_reason(ctx) -> str:
+    return str(getattr(ctx, "motion_abort_reason", "") or "")
+
+
+def _abort_result(ctx, result) -> CheckResult:
+    """结构性错误（转向方向相反）的收口：状态、摘要、排查指引。
+
+    摘要里必须直说「转向方向相反」—— 写成「存在失败项」会让人去查速度精度，
+    而真正的问题是舵机接线或参数符号。
+    """
+    result.status = Status.FAIL
+    if _abort_reason(ctx) == "spin_direction_reversed":
+        result.summary = "转向方向相反（结构性错误），已停止后续运动段"
+    else:
+        result.summary = "左右转向同向（结构性错误），已停止后续运动段"
+    result.detail = (
+        "实际转向与指令方向相反。先查：\n"
+        "1. 舵机（转向）接线极性是否反接\n"
+        "2. baseline 里 spin.steer_angle 的符号约定是否与实际车体一致\n"
+        "3. 转向标定表的方向是否弄反\n\n"
+        "这不是精度偏差，是符号级错误；继续跑只会把错误数据写进报告。"
+    )
+    return result
+
+
+def _direction_reversed(signed_target: float, imu_deg: float,
+                        threshold: float = DIRECTION_REVERSE_DEG) -> bool:
+    """实测航向与目标方向相反且超过阈值。
+
+    左转指令 +360°：实测 +358° 允许（正常过冲），实测 −360° 判反向。
+    """
+    if not signed_target:
+        return False
+    return imu_deg * (1.0 if signed_target > 0 else -1.0) < -abs(threshold)
+
+
+def _new_abort_token(ctx) -> str:
+    """本轮（本次转圈）独享的取消令牌，写进 ctx 供 runner 取消链使用。
+
+    每轮一个新值，上一轮 /tmp/tt_spin_abort_<旧 token> 残留不会命中本轮。
+    """
+    token = uuid.uuid4().hex[:8]
+    try:
+        ctx.spin_abort_token = token
+    except Exception:
+        pass
+    return token
+
+
+def _abort_file(ctx) -> str:
+    """当前这轮转圈的中止文件路径；没有 token 时返回空串（不发 touch）。"""
+    token = str(getattr(ctx, "spin_abort_token", "") or "").strip()
+    return f"{SPIN_ABORT_PREFIX}_{token}" if token else ""
+
+
 def emergency_stop(ctx, reason: str = "用户请求停止") -> None:
     """立即向底盘发零速。
 
@@ -639,7 +800,13 @@ def emergency_stop(ctx, reason: str = "用户请求停止") -> None:
             # 必须先让正在旋转的探针自己停下。
             # 转圈探针以 20 Hz 持续发指令，这里另开连接发的零速
             # 会在 50 ms 内被它覆盖 —— 光发零速是停不住车的。
-            quick.run("touch /tmp/tt_spin_abort", timeout=8, record=False)
+            #
+            # 只 touch 本轮自己的中止文件（/tmp/tt_spin_abort_<token>）。
+            # 固定路径 /tmp/tt_spin_abort 谁都能写，旧文件还会把下一轮
+            # 一启动就误停（PR5 审查 P1-7）。没有 token 就不发 —— 宁可只发零速。
+            abort_file = _abort_file(ctx)
+            if abort_file:
+                quick.run(f"touch {abort_file}", timeout=8, record=False)
             for _ in range(2):
                 quick.run(
                     ros(
@@ -664,7 +831,8 @@ def _run_motion(ctx, speed: float, steer: float, duration: float,
     """跑一次运动探针，返回它的 JSON；失败返回 None。"""
     # 已请求停止：不再发起任何一段。
     # 否则用户点了停止，车还会继续走完剩余的 8 段（审查指出）。
-    if _cancelled(ctx):
+    # 结构性错误（转向方向相反）同理：一旦确认，后续一段指令都不能再发。
+    if _stop_requested(ctx):
         return None
 
     data = run_probe(

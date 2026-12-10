@@ -263,20 +263,27 @@ def test_pack_type_name_known():
 
 
 def test_stats_survives_truncated_stream():
-    """日志被截断（比如进程被 kill）时不能抛异常。"""
+    """日志被截断（比如进程被 kill）时不能抛异常。
+
+    2026-12-10 审查 P1-1：旧实现把截断的尾巴**静默留在缓冲里**（没人再读，
+    等于丢了）。现在 iter_frames 会 EOF 收尾，残余字节记进 trailing_bytes。
+    """
     data = build_frame(VOLTAGE, struct.pack("<f", 12.0)) + b"\x55\xAA\x06"
     stats = ParseStats()
     frames = list(iter_frames(data, stats))
-    # 完整帧解析出来，截断的半帧留在缓冲里不报错
+    # 完整帧解析出来，截断的尾巴被明确丢弃并计数
     assert len(frames) == 1
     assert stats.frames == 1
+    # `55 AA 06` 只有 3 字节，连 6 字节包头都不够：记为 trailing_bytes
+    assert stats.trailing_bytes == 3
+    assert stats.dropped_bytes >= 3
 
 
 def test_buffer_is_bounded_by_single_frame():
     """缓冲区天然有界：最多留一个不完整帧，长度受 LEN_MAX 约束。
 
     2026-11-06 审查：这里原本有一条显式的 BUF_MAX 兵仓，
-    但实测永远不会触发（`_next()` 会把能消费的帧全部消费掉）。
+    但实测永远不会触发（`_scan()` 会把能消费的帧全部消费掉）。
     兵仓已删，改成验证这个真实上界。
     """
     from core.protocol import LEN_MAX, LEN_TO_TOTAL
@@ -304,3 +311,248 @@ def test_large_chunk_is_consumed_immediately():
 
     assert len(parser._buf) == 0
     assert stats.dropped_bytes == 200000
+
+
+# ---------------------------------------------------------------------------
+# P1-1（2026-12-10 审查）：bcc 失败不能按收到的长度整段消费
+# ---------------------------------------------------------------------------
+#
+# 旧实现无论 bcc 真假都 `del buf[:total]`。`len` 字段本身也可能被破坏，
+# 于是一条「bcc 坏 + 长度被改大但仍合法」的帧会把紧邻其后的好帧一起吞掉；
+# 在离线窗口里更糟：残帧压在缓冲里，后面的完整帧永远不出现。
+# 下面每条用例都对应审查要求的一个具体场景。
+
+
+def _corrupt_bcc(frame: bytes) -> bytes:
+    """破坏 bcc 字节，其余字节保持原样。"""
+    out = bytearray(frame)
+    out[-1] ^= 0xFF
+    return bytes(out)
+
+
+def test_good_frame_after_bad_bcc_is_still_extracted():
+    """场景 1：坏 bcc 帧后紧跟一个完整好帧 —— 好帧必须被提取出来。"""
+    stats = ParseStats()
+    parser = FrameParser(stats)
+
+    bad = _corrupt_bcc(build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    good = build_frame(VOLTAGE, struct.pack("<f", 11.70))
+
+    frames = parser.feed(bad + good)
+
+    assert [f.name for f in frames] == ["ODOM_RESPONSE", "Voltage_RESPONSE"]
+    assert frames[0].bcc_ok is False
+    assert frames[1].bcc_ok is True
+    assert frames[1].voltage() == pytest.approx(11.70, abs=1e-4)
+    # 坏候选仍然进统计（不是静默丢弃），且不进有效样本
+    assert stats.bcc_errors == 1
+    assert stats.bcc_ok == 1
+    assert stats.by_type["ODOM_RESPONSE"] == 1
+    assert "ODOM_RESPONSE" not in stats.by_type_ok
+    assert stats.by_type_ok["Voltage_RESPONSE"] == 1
+    assert parser.pending == 0
+
+
+def test_bad_bcc_does_not_consume_declared_length():
+    """bcc 失败时只丢最少字节（至少 1），不能按声明长度跳。
+
+    直接证据是下一帧的偏移：旧实现把好帧当成坏帧的尾部一起消费，
+    好帧根本不会出现；新实现逐字节重同步，好帧的 offset 正好是
+    坏帧的起头位置。
+    """
+    bad = _corrupt_bcc(build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    good = build_frame(VOLTAGE, struct.pack("<f", 12.0))
+
+    parser = FrameParser(ParseStats())
+    frames = parser.feed(bad + good)
+
+    assert len(frames) == 2
+    assert frames[1].bcc_ok is True
+    assert frames[1].offset == len(bad), (
+        f"好帧偏移 {frames[1].offset}，应在 {len(bad)}（坏帧之后）"
+    )
+    # 字节账必须合上：**有效帧**消费的字节 + 丢弃 + 未成帧 == 输入。
+    # 坏候选的 raw 是诊断剖面（供日志回放），它那些字节最终仍被重同步丢弃，
+    # 所以不能把坏帧 raw 也算进「已消费」。
+    consumed = sum(len(f.raw) for f in frames if f.bcc_ok)
+    assert (consumed + parser.stats.dropped_bytes
+            + parser.pending) == parser.stats.bytes_in
+
+
+def test_embedded_head_in_payload_is_not_a_frame_head():
+    """场景 2：payload 里含 `0x55 0xAA` 时不能被误当帧头。
+
+    内外层都完整时，只应得到外层那一帧，payload 原样保留。
+    """
+    payload = b"\x55\xAA" + struct.pack("<8f", *([1.5] * 8))   # 2 + 32 = 34
+    data = build_frame(ODOM, payload)
+    stats = ParseStats()
+    frames = list(iter_frames(data, stats))
+
+    assert len(frames) == 1
+    assert frames[0].bcc_ok is True
+    assert frames[0].payload == payload
+    assert stats.bcc_errors == 0
+    assert stats.dropped_bytes == 0
+
+
+def test_half_frame_payload_containing_head_is_not_split():
+    """场景 2（关键）：半包里的载荷不能当新帧头。
+
+    构造一个载荷里就藏着一条「完整好帧」字节的帧，并**只喂一半**。
+    若解析器在半包里找帧头，就会提前吐出内层帧，把外层帧撕碎。
+    """
+    inner = build_frame(VOLTAGE, struct.pack("<f", 11.9))
+    # 外层载荷 = 内层完整帧 + 补一字节
+    payload = inner + b"\x00"
+    outer = build_frame(ODOM, payload)
+    # 总长 = 5 + len字段 = 5 + (2 + payload)
+    assert len(outer) == LEN_TO_TOTAL + 2 + len(payload)
+
+    parser = FrameParser()
+    # 切在载荷中间：内层帧已经完整到齐，但外层还没喂完
+    cut = len(outer) - 2
+    assert parser.feed(outer[:cut]) == [], "半包里的载荷被误当帧提取了"
+    assert parser.pending == cut
+
+    frames = parser.feed(outer[cut:])
+    assert len(frames) == 1
+    assert frames[0].name == "ODOM_RESPONSE"
+    assert frames[0].bcc_ok is True
+    assert frames[0].payload == payload
+
+
+def test_frame_spanning_two_feeds_is_parsed():
+    """场景 3：跨块 —— 帧跨在 feed 边界上仍能解析。"""
+    data = build_frame(VOLTAGE, struct.pack("<f", 12.34))
+    parser = FrameParser()
+    got = []
+
+    for cut in range(1, len(data)):
+        parser = FrameParser()
+        got = parser.feed(data[:cut]) + parser.feed(data[cut:])
+        assert len(got) == 1, f"在偏移 {cut} 切块后解析到 {len(got)} 帧"
+        assert got[0].bcc_ok is True
+        assert got[0].voltage() == pytest.approx(12.34, abs=1e-4)
+        assert parser.pending == 0
+
+
+def test_two_frames_glued_in_one_feed():
+    """场景 4：粘连 —— 两帧连在一起一次 feed 能出两帧。"""
+    first = build_frame(ODOM, struct.pack("<10f", *([2.0] * 10)))
+    second = build_frame(VOLTAGE, struct.pack("<f", 11.2))
+    parser = FrameParser()
+
+    frames = parser.feed(first + second)
+
+    assert [f.name for f in frames] == ["ODOM_RESPONSE", "Voltage_RESPONSE"]
+    assert all(f.bcc_ok for f in frames)
+    assert frames[1].voltage() == pytest.approx(11.2, abs=1e-4)
+    assert parser.pending == 0
+
+
+def test_corrupted_length_field_does_not_swallow_next_frame():
+    """场景 5：长度字段被破坏（但仍在合法范围内）时不吞掉后一帧。"""
+    odom = bytearray(build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    assert len(odom) == 47
+    odom[2] = 0x34             # len 42 -> 52（合法），声明总长 57
+    good = build_frame(VOLTAGE, struct.pack("<f", 11.8))
+
+    stats = ParseStats()
+    parser = FrameParser(stats)
+    frames = parser.feed(bytes(odom) + good)
+
+    good_frames = [f for f in frames if f.bcc_ok]
+    assert len(good_frames) == 1, f"好帧被吞掉了：{[(f.name, f.bcc_ok) for f in frames]}"
+    assert good_frames[0].name == "Voltage_RESPONSE"
+    assert good_frames[0].voltage() == pytest.approx(11.8, abs=1e-4)
+    assert stats.bcc_errors >= 1
+    assert stats.by_type_ok == {"Voltage_RESPONSE": 1}
+
+
+def test_corrupted_length_shrunk_still_finds_next_frame():
+    """长度被改小（仍合法）时同理：后面的好帧必须还能找到。"""
+    odom = bytearray(build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    odom[2] = 0x06             # len 42 -> 6，声明总长 11（只覆盖头部）
+    good = build_frame(VOLTAGE, struct.pack("<f", 12.2))
+
+    stats = ParseStats()
+    frames = list(iter_frames(bytes(odom) + good, stats))
+
+    good_frames = [f for f in frames if f.bcc_ok]
+    assert len(good_frames) == 1
+    assert good_frames[0].voltage() == pytest.approx(12.2, abs=1e-4)
+    assert stats.bcc_errors >= 1
+
+
+def test_finalize_reports_truncated_half_frame():
+    """场景 6：EOF 收尾 —— 半帧残余被明确记录，而非静默丢弃。"""
+    full = build_frame(VOLTAGE, struct.pack("<f", 12.0))
+    half = full[:6]            # 只到包头，声明总长 11
+
+    stats = ParseStats()
+    parser = FrameParser(stats)
+    assert parser.feed(half) == []
+    assert parser.pending == 6
+
+    rest = parser.finalize()
+
+    assert rest == []
+    assert parser.pending == 0, "收尾后不应再留缓冲"
+    assert stats.truncated_frames == 1, "截断的候选没被记录"
+    assert stats.trailing_bytes == 6, "残余字节没被记录"
+    assert stats.dropped_bytes == 6
+    # 幂等：再收一次不会重复计数
+    assert parser.finalize() == []
+    assert stats.truncated_frames == 1
+
+
+def test_finalize_recovers_frame_buried_by_bad_length():
+    """EOF 收尾的关键后果：被残帧“压住”的完整帧必须被救出。
+
+    审查方报的就是这个：离线窗口结束时，后面完整帧永远留在缓冲。
+    """
+    odom = bytearray(build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    odom[2] = 0xF0             # 声明 len=240 -> 总长 245，远大于实际 47
+    good = build_frame(VOLTAGE, struct.pack("<f", 11.65))
+
+    stats = ParseStats()
+    parser = FrameParser(stats)
+    assert parser.feed(bytes(odom) + good) == []   # 实时视角：还在等 245 字节
+    assert parser.pending == len(odom) + len(good)
+
+    frames = parser.finalize()
+
+    assert len(frames) == 1, f"收尾后仍未提取出被埋的好帧：{frames}"
+    assert frames[0].bcc_ok is True
+    assert frames[0].voltage() == pytest.approx(11.65, abs=1e-4)
+    assert stats.truncated_frames == 1
+    assert stats.trailing_bytes > 0
+    assert parser.pending == 0
+
+
+def test_iter_frames_finalizes_so_tail_is_not_silently_lost():
+    """iter_frames（日志回放）必须自带 EOF 收尾。"""
+    odom = bytearray(build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    odom[2] = 0xF0
+    good = build_frame(VOLTAGE, struct.pack("<f", 11.9))
+    stats = ParseStats()
+
+    frames = list(iter_frames(bytes(odom) + good, stats))
+
+    assert [f.name for f in frames] == ["Voltage_RESPONSE"]
+    assert stats.truncated_frames == 1
+
+
+def test_length_errors_and_bad_candidates_are_counted_separately():
+    """统计口径：长度非法 vs bcc 失败是两种诊断，不能混算。"""
+    stats = ParseStats()
+    # 长度非法（> LEN_MAX）的伪包头：逐字节重扫后丢弃
+    data = bytes([0x55, 0xAA, 0xFF, 0xFF]) + _corrupt_bcc(
+        build_frame(ODOM, struct.pack("<10f", *([1.0] * 10))))
+    frames = list(iter_frames(data, stats))
+
+    assert [f.bcc_ok for f in frames] == [False]
+    assert stats.length_errors >= 1
+    assert stats.bcc_errors == 1
+    assert stats.dropped_bytes > 0
